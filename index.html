@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GitHub Copilot Chat Reader</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>GitHub Copilot Chat Reader</h1>
+            <p>Browse and explore your old GitHub Copilot conversations</p>
+        </header>
+
+        <div class="main-content">
+            <!-- Left panel: Chat list -->
+            <div class="chat-list-panel">
+                <div class="search-section">
+                    <input type="text" id="searchInput" placeholder="Search chats...">
+                    <input type="file" id="fileInput" webkitdirectory directory multiple style="display: none;">
+                    <button id="loadRealChatsBtn">Select Workspace Storage Folder</button>
+                    <div class="workspace-path">
+                        <small>~/Library/Application Support/Code/User/workspaceStorage/</small>
+                    </div>
+                    <div class="file-info" id="fileInfo"></div>
+                </div>
+                
+                <div class="stats">
+                    <span id="chatCount">0 chats found</span>
+                </div>
+                
+                <div id="chatList" class="chat-list">
+                    <!-- Chat items will be populated here -->
+                </div>
+            </div>
+
+            <!-- Right panel: Chat viewer -->
+            <div class="chat-viewer-panel">
+                <div class="chat-header">
+                    <div class="chat-header-top">
+                        <h2 id="chatTitle">Select a chat to view</h2>
+                        <div class="chat-search-box" id="chatSearchBox" style="display: none;">
+                            <input type="text" id="chatSearchInput" placeholder="Search in this chat...">
+                            <button id="chatSearchPrev">↑</button>
+                            <button id="chatSearchNext">↓</button>
+                            <button id="chatSearchClear">Clear</button>
+                            <span class="search-results-info" id="chatSearchResults"></span>
+                        </div>
+                    </div>
+                    <div class="chat-meta">
+                        <span id="chatDate"></span>
+                        <span id="chatWorkspace"></span>
+                    </div>
+                </div>
+                
+                <!-- In-chat search overlay -->
+                <div class="in-chat-search" id="inChatSearch">
+                    <input type="text" id="inChatSearchInput" placeholder="Search in chat...">
+                    <button id="prevResult">↑</button>
+                    <button id="nextResult">↓</button>
+                    <span class="search-counter" id="searchCounter">0/0</span>
+                    <button id="closeSearch">✕</button>
+                </div>
+                
+                <div id="chatContent" class="chat-content">
+                    <div class="welcome-message">
+                        <h3>GitHub Copilot Chat Reader</h3>
+                        <p>Click "Select Workspace Storage Folder" to browse your GitHub Copilot chat history.</p>
+                        <p>Navigate to and select your entire <code>workspaceStorage</code> folder.</p>
+                        <div class="path-hint">
+                            <strong>Default location:</strong><br>
+                            <code>~/Library/Application Support/Code/User/workspaceStorage/</code>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>

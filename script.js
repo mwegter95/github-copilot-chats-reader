@@ -1,0 +1,936 @@
+class GitHubCopilotChatReader {
+    constructor() {
+        this.chats = [];
+        this.filteredChats = [];
+        this.selectedChat = null;
+        this.currentSearchTerm = '';
+        this.searchResults = [];
+        this.currentSearchIndex = -1;
+        this.init();
+    }
+
+    init() {
+        this.bindEvents();
+        this.updateChatCount();
+        // Auto-trigger folder selection on first visit
+        this.showInitialMessage();
+    }
+
+    bindEvents() {
+        document.getElementById('loadRealChatsBtn').addEventListener('click', () => this.loadRealChats());
+        document.getElementById('fileInput').addEventListener('change', (e) => this.handleFiles(e.target.files));
+        document.getElementById('searchInput').addEventListener('input', (e) => this.filterChats(e.target.value));
+        
+        // Dedicated chat search events
+        document.getElementById('chatSearchInput').addEventListener('input', (e) => this.performChatSearch(e.target.value));
+        document.getElementById('chatSearchInput').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (e.shiftKey) {
+                    this.goToPreviousResult();
+                } else {
+                    this.goToNextResult();
+                }
+            }
+        });
+        document.getElementById('chatSearchPrev').addEventListener('click', () => this.goToPreviousResult());
+        document.getElementById('chatSearchNext').addEventListener('click', () => this.goToNextResult());
+        document.getElementById('chatSearchClear').addEventListener('click', () => this.clearChatSearch());
+        
+        // In-chat search events (overlay)\n        document.getElementById('inChatSearchInput').addEventListener('input', (e) => this.performInChatSearch(e.target.value));
+        document.getElementById('inChatSearchInput').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (e.shiftKey) {
+                    this.goToPreviousResult();
+                } else {
+                    this.goToNextResult();
+                }
+            }
+            if (e.key === 'Escape') {
+                this.closeInChatSearch();
+            }
+        });
+        document.getElementById('prevResult').addEventListener('click', () => this.goToPreviousResult());
+        document.getElementById('nextResult').addEventListener('click', () => this.goToNextResult());
+        document.getElementById('closeSearch').addEventListener('click', () => this.closeInChatSearch());
+        
+        // Keyboard shortcuts
+        document.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'f' && this.selectedChat) {
+                e.preventDefault();
+                this.openInChatSearch();
+            }
+        });
+    }
+
+    showInitialMessage() {
+        const chatList = document.getElementById('chatList');
+        chatList.innerHTML = `
+            <div class="loading">
+                <h4>Ready to Load Your Chats</h4>
+                <p>Click "Select Workspace Storage Folder" above to get started.</p>
+                <div style="margin: 1rem 0; padding: 1rem; background-color: #2d2d30; border-radius: 8px; border-left: 4px solid #007acc;">
+                    <strong>💡 Tip:</strong> Navigate to:<br>
+                    <code style="background-color: #3c3c3c; padding: 0.2rem 0.4rem; border-radius: 3px; font-family: monospace;">~/Library/Application Support/Code/User/workspaceStorage/</code>
+                </div>
+            </div>
+        `;
+    }
+
+    loadRealChats() {
+        document.getElementById('fileInput').click();
+    }
+
+    async handleFiles(files) {
+        const loadButton = document.getElementById('loadRealChatsBtn');
+        const chatList = document.getElementById('chatList');
+        const fileInfo = document.getElementById('fileInfo');
+        
+        loadButton.disabled = true;
+        loadButton.textContent = 'Processing...';
+        chatList.innerHTML = '<div class="loading"><div class="spinner"></div>Processing workspace storage...</div>';
+        
+        try {
+            const chatSessions = [];
+            const titleMap = new Map(); // Store titles found in editing sessions
+            let processedFiles = 0;
+            let chatFiles = 0;
+            
+            // Show file info
+            fileInfo.style.display = 'block';
+            fileInfo.textContent = `Processing ${files.length} files from workspace storage...`;
+            
+            // First pass: Look for titles in chatEditingSessions folders
+            for (const file of files) {
+                if (file.webkitRelativePath.includes('chatEditingSessions') && file.name.endsWith('.json')) {
+                    try {
+                        const content = await this.readFileAsText(file);
+                        const editingData = JSON.parse(content);
+                        
+                        // Extract session ID from filename or path
+                        const sessionId = file.name.replace('.json', '');
+                        
+                        // Look for title in editing session data
+                        let title = null;
+                        if (editingData.title) title = editingData.title;
+                        else if (editingData.name) title = editingData.name;
+                        else if (editingData.subject) title = editingData.subject;
+                        else if (editingData.sessionTitle) title = editingData.sessionTitle;
+                        
+                        if (title && typeof title === 'string' && title.trim()) {
+                            titleMap.set(sessionId, title.trim());
+                            console.log(`Found title for ${sessionId}: "${title}"`);
+                        }
+                    } catch (error) {
+                        // Ignore parsing errors in editing sessions
+                    }
+                }
+            }
+            
+            // Second pass: Process chat sessions
+            for (const file of files) {
+                processedFiles++;
+                
+                // Look for chat session JSON files
+                if (file.name.match(/^[a-f0-9-]+\.json$/) && file.webkitRelativePath.includes('chatSessions')) {
+                    try {
+                        const content = await this.readFileAsText(file);
+                        const chatData = JSON.parse(content);
+                        
+                        // Debug: log the structure of the first few files
+                        if (chatFiles < 5) {
+                            console.log(`\n=== DETAILED STRUCTURE for ${file.name} ===`);
+                            console.log('Full chatData object:', chatData);
+                            console.log('Top-level keys:', Object.keys(chatData));
+                            console.log('Title search results:');
+                            console.log('  chatData.title:', chatData.title);
+                            console.log('  chatData.name:', chatData.name);
+                            console.log('  chatData.subject:', chatData.subject);
+                            console.log('  chatData.sessionTitle:', chatData.sessionTitle);
+                            console.log('  chatData.chatTitle:', chatData.chatTitle);
+                            console.log('  chatData.metadata:', chatData.metadata);
+                            if (chatData.requests && chatData.requests[0]) {
+                                console.log('First request full object:', chatData.requests[0]);
+                                console.log('First request keys:', Object.keys(chatData.requests[0]));
+                            }
+                            console.log('=================================\n');
+                        }
+                        
+                        if (chatData.requests && chatData.requests.length > 0) {
+                            const sessionId = file.name.replace('.json', '');
+                            const storedTitle = titleMap.get(sessionId);
+                            
+                            const chat = this.parseChatSession(chatData, file, storedTitle);
+                            if (chat) {
+                                chatSessions.push(chat);
+                                chatFiles++;
+                            }
+                        }
+                    } catch (error) {
+                        console.warn(`Error parsing ${file.name}:`, error);
+                    }
+                }
+                
+                // Update progress
+                if (processedFiles % 10 === 0) {
+                    fileInfo.textContent = `Processed ${processedFiles}/${files.length} files, found ${chatFiles} chats...`;
+                    await new Promise(resolve => setTimeout(resolve, 1));
+                }
+            }
+            
+            this.chats = chatSessions.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            this.filteredChats = [...this.chats];
+            this.renderChatList();
+            this.updateChatCount();
+            
+            fileInfo.textContent = `✅ Loaded ${chatSessions.length} chat sessions from ${files.length} files`;
+            
+        } catch (error) {
+            console.error('Error processing files:', error);
+            chatList.innerHTML = '<div class="loading">Error processing files. Make sure you selected the correct folder.</div>';
+            fileInfo.textContent = '❌ Error processing files';
+        } finally {
+            loadButton.disabled = false;
+            loadButton.textContent = 'Select Workspace Storage Folder';
+        }
+    }
+
+    readFileAsText(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsText(file);
+        });
+    }
+
+    parseChatSession(chatData, file, storedTitle = null) {
+        try {
+            if (!chatData.requests || chatData.requests.length === 0) {
+                return null;
+            }
+            
+            console.log(`\n--- PARSING CHAT FILE ${file.name} ---`);
+            console.log('First request structure:');
+            if (chatData.requests[0]) {
+                console.log('  Keys:', Object.keys(chatData.requests[0]));
+                console.log('  message field:', chatData.requests[0].message);
+                console.log('  message type:', typeof chatData.requests[0].message);
+                if (chatData.requests[0].message) {
+                    console.log('  message keys:', Object.keys(chatData.requests[0].message));
+                    console.log('  message.role:', chatData.requests[0].message.role);
+                    console.log('  message.content:', chatData.requests[0].message.content);
+                }
+            }
+            
+            // Extract workspace info from file path
+            const pathParts = file.webkitRelativePath.split('/');
+            const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+            
+            // Helper function to extract text content from various structures
+            const extractContent = (obj) => {
+                if (typeof obj === 'string') {
+                    return obj;
+                }
+                if (obj && typeof obj === 'object') {
+                    // GitHub Copilot uses 'text' field for messages
+                    if (obj.text && typeof obj.text === 'string') {
+                        return obj.text;
+                    }
+                    // Check for common content fields
+                    if (obj.content && typeof obj.content === 'string') {
+                        return obj.content;
+                    }
+                    if (obj.value && typeof obj.value === 'string') {
+                        return obj.value;
+                    }
+                    // Check for nested message
+                    if (obj.message && typeof obj.message === 'string') {
+                        return obj.message;
+                    }
+                    if (obj.message && obj.message.content) {
+                        return extractContent(obj.message.content);
+                    }
+                    if (obj.message && obj.message.text) {
+                        return extractContent(obj.message.text);
+                    }
+                    // If it's an array, try the first element
+                    if (Array.isArray(obj) && obj.length > 0) {
+                        return extractContent(obj[0]);
+                    }
+                }
+                return null;
+            };
+            
+            // First, try to use stored title from chatEditingSessions
+            let title = 'Untitled Chat';
+            let firstUserMessage = null;
+            
+            if (storedTitle) {
+                title = storedTitle;
+                console.log(`Using stored title: "${title}"`);
+            }
+            // Check for customTitle field (seen in the logs!)
+            else if (chatData.customTitle && typeof chatData.customTitle === 'string' && chatData.customTitle.trim()) {
+                title = chatData.customTitle.trim();
+                console.log(`Using customTitle: "${title}"`);
+            }
+            // Then try to find stored title in common GitHub Copilot title fields
+            else if (chatData.title && typeof chatData.title === 'string' && chatData.title.trim()) {
+                title = chatData.title.trim();
+            } else if (chatData.name && typeof chatData.name === 'string' && chatData.name.trim()) {
+                title = chatData.name.trim();
+            } else if (chatData.subject && typeof chatData.subject === 'string' && chatData.subject.trim()) {
+                title = chatData.subject.trim();
+            } else if (chatData.sessionTitle && typeof chatData.sessionTitle === 'string' && chatData.sessionTitle.trim()) {
+                title = chatData.sessionTitle.trim();
+            } else if (chatData.chatTitle && typeof chatData.chatTitle === 'string' && chatData.chatTitle.trim()) {
+                title = chatData.chatTitle.trim();
+            } else if (chatData.metadata?.title && typeof chatData.metadata.title === 'string' && chatData.metadata.title.trim()) {
+                title = chatData.metadata.title.trim();
+            } else if (chatData.metadata?.name && typeof chatData.metadata.name === 'string' && chatData.metadata.name.trim()) {
+                title = chatData.metadata.name.trim();
+            } else {
+                // If no stored title found, fall back to deriving from first user message
+                console.log('No stored title found, searching through requests...');
+                for (const request of chatData.requests) {
+                    let userContent = null;
+                    console.log('Checking request:', {
+                        message: request.message,
+                        messageRole: request.message?.role,
+                        hasContent: !!request.message?.content
+                    });
+                    
+                    // Check GitHub Copilot message structure: {text: "...", parts: [...]}
+                    if (request.message && request.message.text) {
+                        userContent = extractContent(request.message.text);
+                        console.log('Found user message from text field:', userContent?.substring(0, 100));
+                        if (userContent) {
+                            firstUserMessage = userContent;
+                            console.log('Using user message for title:', userContent.substring(0, 50));
+                            break;
+                        }
+                    }
+                    // Check traditional structure
+                    else if (request.message && request.message.role === 'user') {
+                        userContent = extractContent(request.message.content);
+                        console.log('Found user message content:', userContent?.substring(0, 100));
+                    } else if (request.role === 'user') {
+                        userContent = extractContent(request.content) || extractContent(request);
+                    } else if (request.prompt) {
+                        userContent = extractContent(request.prompt);
+                    } else if (request.input) {
+                        userContent = extractContent(request.input);
+                    }
+                    
+                    if (userContent) {
+                        firstUserMessage = userContent;
+                        console.log('Using user message for title:', userContent.substring(0, 50));
+                        break;
+                    }
+                }
+                
+                if (firstUserMessage) {
+                    // Clean up the title - take first line or first 100 characters
+                    title = firstUserMessage.split('\n')[0].substring(0, 100).trim();
+                    if (title.length === 100) {
+                        title += '...';
+                    }
+                } else {
+                    console.log('NO USER MESSAGE FOUND - staying with Untitled Chat');
+                }
+            }
+            
+            // Get timestamp from the first request
+            const timestamp = chatData.requests[0]?.timestamp || 
+                            chatData.requests[0]?.createdAt || 
+                            chatData.createdAt || 
+                            new Date().toISOString();
+            
+            // Parse messages with better logic
+            const messages = [];
+            
+            for (const request of chatData.requests) {
+                // Handle user message - GitHub Copilot format: {text: "...", parts: [...]}
+                if (request.message && request.message.text) {
+                    const content = extractContent(request.message.text);
+                    if (content) {
+                        messages.push({
+                            type: 'user',
+                            content: content
+                        });
+                    }
+                }
+                // Handle traditional format
+                else if (request.message && request.message.role === 'user') {
+                    const content = extractContent(request.message.content);
+                    if (content) {
+                        messages.push({
+                            type: 'user',
+                            content: content
+                        });
+                    }
+                } else if (request.role === 'user') {
+                    const content = extractContent(request.content) || extractContent(request);
+                    if (content) {
+                        messages.push({
+                            type: 'user',
+                            content: content
+                        });
+                    }
+                } else if (request.prompt) {
+                    const content = extractContent(request.prompt);
+                    if (content) {
+                        messages.push({
+                            type: 'user',
+                            content: content
+                        });
+                    }
+                }
+                
+                // Handle assistant message in same request
+                if (request.message && request.message.role === 'assistant') {
+                    const content = extractContent(request.message.content);
+                    if (content) {
+                        messages.push({
+                            type: 'assistant',
+                            content: content
+                        });
+                    }
+                } else if (request.role === 'assistant') {
+                    const content = extractContent(request.content) || extractContent(request);
+                    if (content) {
+                        messages.push({
+                            type: 'assistant',
+                            content: content
+                        });
+                    }
+                }
+                
+                // Handle response array or object
+                if (request.response) {
+                    const responses = Array.isArray(request.response) ? request.response : [request.response];
+                    for (const response of responses) {
+                        const content = extractContent(response.message) || extractContent(response);
+                        if (content) {
+                            messages.push({
+                                type: 'assistant',
+                                content: content
+                            });
+                        }
+                    }
+                }
+            }
+            
+            console.log(`Final title for ${file.name}: "${title}"`);
+            console.log(`Parsed chat "${title}" with ${messages.length} messages from file ${file.name}`);
+            if (messages.length > 0) {
+                console.log('First message preview:', messages[0].content.substring(0, 50) + '...');
+            }
+            console.log('--- END PARSING ---\n');
+            
+            return {
+                id: file.name.replace('.json', ''),
+                title: title,
+                timestamp: timestamp,
+                workspace: workspaceHash ? `Workspace ${workspaceHash.substring(0, 8)}...` : 'Unknown',
+                filePath: file.webkitRelativePath,
+                messages: messages
+            };
+            
+        } catch (error) {
+            console.error('Error parsing chat session:', error, chatData);
+            return null;
+        }
+    }
+
+    async scanWorkspaceStorage() {
+        // Mock implementation - in a real app, this would scan the actual file system
+        // For demonstration, we'll create some sample chat data based on the structure we found
+        
+        const mockChats = [
+            {
+                id: 'mock-1',
+                title: 'Help me create a React component for user authentication',
+                timestamp: '2024-01-10T14:30:00Z',
+                workspace: 'react-auth-project',
+                messages: [
+                    {
+                        type: 'user',
+                        content: 'Help me create a React component for user authentication'
+                    },
+                    {
+                        type: 'assistant',
+                        content: 'I\'ll help you create a React authentication component. Here\'s a basic implementation:\n\n```jsx\nimport React, { useState } from \'react\';\n\nconst AuthComponent = () => {\n  const [email, setEmail] = useState(\'\');\n  const [password, setPassword] = useState(\'\');\n  const [isLogin, setIsLogin] = useState(true);\n\n  const handleSubmit = async (e) => {\n    e.preventDefault();\n    // Authentication logic here\n  };\n\n  return (\n    <form onSubmit={handleSubmit}>\n      <input \n        type="email" \n        value={email}\n        onChange={(e) => setEmail(e.target.value)}\n        placeholder="Email"\n      />\n      <input \n        type="password" \n        value={password}\n        onChange={(e) => setPassword(e.target.value)}\n        placeholder="Password"\n      />\n      <button type="submit">\n        {isLogin ? \'Login\' : \'Sign Up\'}\n      </button>\n    </form>\n  );\n};\n\nexport default AuthComponent;\n```'
+                    }
+                ]
+            },
+            {
+                id: 'mock-2',
+                title: 'How to implement error handling in Node.js Express',
+                timestamp: '2024-01-09T11:15:00Z',
+                workspace: 'express-api-project',
+                messages: [
+                    {
+                        type: 'user',
+                        content: 'How to implement error handling in Node.js Express?'
+                    },
+                    {
+                        type: 'assistant',
+                        content: 'Here\'s how to implement comprehensive error handling in Express.js:\n\n## 1. Basic Error Handling Middleware\n\n```javascript\n// Error handling middleware (must be last)\napp.use((err, req, res, next) => {\n  console.error(err.stack);\n  \n  // Default error response\n  const statusCode = err.statusCode || 500;\n  const message = err.message || \'Internal Server Error\';\n  \n  res.status(statusCode).json({\n    error: {\n      message,\n      ...(process.env.NODE_ENV === \'development\' && { stack: err.stack })\n    }\n  });\n});\n```\n\n## 2. Custom Error Classes\n\n```javascript\nclass AppError extends Error {\n  constructor(message, statusCode) {\n    super(message);\n    this.statusCode = statusCode;\n    this.isOperational = true;\n    \n    Error.captureStackTrace(this, this.constructor);\n  }\n}\n\nmodule.exports = AppError;\n```'
+                    }
+                ]
+            }
+        ];
+
+        // Simulate network delay
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        
+        this.chats = mockChats;
+        this.filteredChats = [...this.chats];
+        this.updateChatCount();
+    }
+
+    filterChats(searchTerm) {
+        const term = searchTerm.toLowerCase().trim();
+        
+        if (!term) {
+            this.filteredChats = [...this.chats];
+        } else {
+            this.filteredChats = this.chats.filter(chat =>
+                chat.title.toLowerCase().includes(term) ||
+                chat.workspace.toLowerCase().includes(term) ||
+                chat.messages.some(msg => 
+                    msg.content.toLowerCase().includes(term)
+                )
+            );
+        }
+        
+        this.renderChatList();
+        this.updateChatCount();
+    }
+
+    renderChatList() {
+        const chatList = document.getElementById('chatList');
+        
+        if (this.filteredChats.length === 0) {
+            chatList.innerHTML = '<div class="loading">No chats found matching your search.</div>';
+            return;
+        }
+
+        chatList.innerHTML = this.filteredChats.map(chat => {
+            const date = new Date(chat.timestamp).toLocaleDateString('en-US', {
+                year: 'numeric',
+                month: 'short',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit'
+            });
+
+            return `
+                <div class="chat-item ${chat.id === this.selectedChat?.id ? 'selected' : ''}" 
+                     onclick="chatReader.selectChat('${chat.id}')">
+                    <div class="chat-item-title">${this.escapeHtml(chat.title)}</div>
+                    <div class="chat-item-date">${date}</div>
+                    <div class="chat-item-workspace">${this.escapeHtml(chat.workspace)}</div>
+                </div>
+            `;
+        }).join('');
+    }
+
+    selectChat(chatId) {
+        this.selectedChat = this.chats.find(chat => chat.id === chatId);
+        
+        if (this.selectedChat) {
+            this.renderChatViewer();
+            this.renderChatList(); // Re-render to update selection
+            
+            // Clear any existing search state to prevent bugs
+            this.clearAllSearches();
+            
+            // Show the dedicated chat search box
+            document.getElementById('chatSearchBox').style.display = 'flex';
+            
+            // If there's a current global search term, put it in the chat search
+            const globalSearchTerm = document.getElementById('searchInput').value.trim();
+            if (globalSearchTerm) {
+                document.getElementById('chatSearchInput').value = globalSearchTerm;
+                this.performChatSearch(globalSearchTerm);
+            }
+        }
+    }
+
+    renderChatViewer() {
+        const chat = this.selectedChat;
+        
+        document.getElementById('chatTitle').textContent = chat.title;
+        
+        const date = new Date(chat.timestamp).toLocaleDateString('en-US', {
+            year: 'numeric',
+            month: 'long',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+        });
+        
+        document.getElementById('chatDate').textContent = date;
+        document.getElementById('chatWorkspace').textContent = `Workspace: ${chat.workspace}`;
+        
+        const chatContent = document.getElementById('chatContent');
+        chatContent.innerHTML = chat.messages.map(message => {
+            const role = message.type === 'user' ? 'user' : 'assistant';
+            const roleLabel = message.type === 'user' ? 'You' : 'GitHub Copilot';
+            
+            return `
+                <div class="message ${role}">
+                    <div class="message-header">${roleLabel}</div>
+                    <div class="message-content">${this.formatMessageContent(message.content)}</div>
+                </div>
+            `;
+        }).join('');
+    }
+
+    formatMessageContent(content) {
+        // Basic markdown-like formatting for code blocks
+        content = this.escapeHtml(content);
+        
+        // Format code blocks
+        content = content.replace(/```(\w+)?\n([\s\S]*?)```/g, (match, lang, code) => {
+            return `<pre><code class="language-${lang || 'text'}">${code.trim()}</code></pre>`;
+        });
+        
+        // Format inline code
+        content = content.replace(/`([^`]+)`/g, '<code>$1</code>');
+        
+        // Format line breaks
+        content = content.replace(/\n/g, '<br>');
+        
+        return content;
+    }
+
+    updateChatCount() {
+        const count = this.filteredChats.length;
+        document.getElementById('chatCount').textContent = 
+            `${count} chat${count !== 1 ? 's' : ''} found`;
+    }
+
+    escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+
+    // In-chat search functionality
+    clearAllSearches() {
+        // Clear overlay search
+        document.getElementById('inChatSearch').style.display = 'none';
+        document.getElementById('inChatSearchInput').value = '';
+        
+        // Clear dedicated chat search
+        document.getElementById('chatSearchInput').value = '';
+        document.getElementById('chatSearchResults').textContent = '';
+        
+        // Clear highlights and reset state
+        this.clearSearchHighlights();
+        this.searchResults = [];
+        this.currentSearchIndex = -1;
+        this.currentSearchTerm = '';
+    }
+
+    // Dedicated chat search (in header)
+    performChatSearch(searchTerm) {
+        this.currentSearchTerm = searchTerm.toLowerCase().trim();
+        this.clearSearchHighlights();
+        this.searchResults = [];
+        this.currentSearchIndex = -1;
+
+        if (!this.currentSearchTerm || !this.selectedChat) {
+            this.updateChatSearchCounter();
+            return;
+        }
+
+        this.highlightSearchTerms();
+        this.updateChatSearchCounter();
+
+        // Go to first result if any found
+        if (this.searchResults.length > 0) {
+            this.currentSearchIndex = 0;
+            this.updateCurrentHighlight();
+        }
+    }
+
+    clearChatSearch() {
+        document.getElementById('chatSearchInput').value = '';
+        this.performChatSearch('');
+    }
+
+    updateChatSearchCounter() {
+        const counter = document.getElementById('chatSearchResults');
+        if (this.searchResults.length === 0) {
+            counter.textContent = this.currentSearchTerm ? 'No results' : '';
+        } else {
+            counter.textContent = `${this.currentSearchIndex + 1} of ${this.searchResults.length}`;
+        }
+
+        // Update button states
+        const prevBtn = document.getElementById('chatSearchPrev');
+        const nextBtn = document.getElementById('chatSearchNext');
+        prevBtn.disabled = this.searchResults.length === 0;
+        nextBtn.disabled = this.searchResults.length === 0;
+    }
+
+    highlightSearchTerms() {
+        const chatContent = document.getElementById('chatContent');
+        
+        // Clear any existing highlights first
+        this.clearSearchHighlights();
+        
+        if (!this.currentSearchTerm) {
+            return;
+        }
+
+        // Create a new TreeWalker to find text nodes
+        const walker = document.createTreeWalker(
+            chatContent,
+            NodeFilter.SHOW_TEXT,
+            {
+                acceptNode: function(node) {
+                    // Skip nodes that are already inside highlight spans
+                    if (node.parentElement && node.parentElement.classList.contains('search-highlight')) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+                    // Only accept text nodes that contain our search term
+                    if (node.nodeValue && node.nodeValue.toLowerCase().includes(this.currentSearchTerm)) {
+                        return NodeFilter.FILTER_ACCEPT;
+                    }
+                    return NodeFilter.FILTER_REJECT;
+                }.bind(this)
+            },
+            false
+        );
+
+        const textNodes = [];
+        let node;
+        while (node = walker.nextNode()) {
+            textNodes.push(node);
+        }
+
+        // Process each text node that contains our search term
+        textNodes.forEach(textNode => {
+            if (textNode.parentElement && !textNode.parentElement.classList.contains('search-highlight')) {
+                this.highlightTextInNode(textNode, this.currentSearchTerm);
+            }
+        });
+
+        // Collect all highlighted elements after highlighting
+        this.searchResults = Array.from(chatContent.querySelectorAll('.search-highlight'));
+        
+        console.log(`Found ${this.searchResults.length} search results for "${this.currentSearchTerm}"`);
+    }
+
+    openInChatSearch() {
+        if (!this.selectedChat) return;
+        // Clear dedicated search when using overlay
+        this.clearChatSearch();
+        document.getElementById('inChatSearch').style.display = 'flex';
+        document.getElementById('inChatSearchInput').focus();
+    }
+
+    closeInChatSearch() {
+        document.getElementById('inChatSearch').style.display = 'none';
+        document.getElementById('inChatSearchInput').value = '';
+        this.clearSearchHighlights();
+        this.searchResults = [];
+        this.currentSearchIndex = -1;
+        this.updateSearchCounter();
+    }
+
+    performInChatSearch(searchTerm) {
+        // Clear dedicated search when using overlay
+        document.getElementById('chatSearchInput').value = '';
+        
+        this.currentSearchTerm = searchTerm.toLowerCase().trim();
+        this.clearSearchHighlights();
+        this.searchResults = [];
+        this.currentSearchIndex = -1;
+
+        if (!this.currentSearchTerm || !this.selectedChat) {
+            this.updateSearchCounter();
+            return;
+        }
+
+        this.highlightSearchTerms();
+        this.updateSearchCounter();
+
+        // Go to first result if any found
+        if (this.searchResults.length > 0) {
+            this.currentSearchIndex = 0;
+            this.updateCurrentHighlight();
+        }
+    }
+
+    highlightTextInNode(textNode, searchTerm) {
+        const parent = textNode.parentNode;
+        const text = textNode.nodeValue;
+        const lowerText = text.toLowerCase();
+        const lowerSearchTerm = searchTerm.toLowerCase();
+        let lastIndex = 0;
+        let index = 0;
+
+        const fragment = document.createDocumentFragment();
+        let hasMatches = false;
+
+        while ((index = lowerText.indexOf(lowerSearchTerm, lastIndex)) !== -1) {
+            hasMatches = true;
+            
+            // Add text before match
+            if (index > lastIndex) {
+                fragment.appendChild(document.createTextNode(text.slice(lastIndex, index)));
+            }
+
+            // Add highlighted match
+            const mark = document.createElement('span');
+            mark.className = 'search-highlight';
+            mark.textContent = text.slice(index, index + lowerSearchTerm.length);
+            fragment.appendChild(mark);
+
+            lastIndex = index + lowerSearchTerm.length;
+        }
+
+        // Add remaining text
+        if (lastIndex < text.length) {
+            fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+
+        // Only replace if we found matches
+        if (hasMatches) {
+            parent.replaceChild(fragment, textNode);
+        }
+    }
+
+    clearSearchHighlights() {
+        const chatContent = document.getElementById('chatContent');
+        if (!chatContent) return;
+        
+        const highlights = chatContent.querySelectorAll('.search-highlight');
+        highlights.forEach(highlight => {
+            const parent = highlight.parentNode;
+            if (parent) {
+                // Replace the highlight with its text content
+                const textNode = document.createTextNode(highlight.textContent);
+                parent.replaceChild(textNode, highlight);
+            }
+        });
+        
+        // Normalize text nodes to merge adjacent ones
+        this.normalizeTextNodes(chatContent);
+    }
+
+    normalizeTextNodes(element) {
+        const walker = document.createTreeWalker(
+            element,
+            NodeFilter.SHOW_TEXT,
+            null,
+            false
+        );
+        
+        let node;
+        let nodesToNormalize = [];
+        
+        while (node = walker.nextNode()) {
+            if (node.parentElement) {
+                nodesToNormalize.push(node.parentElement);
+            }
+        }
+        
+        // Remove duplicates and normalize
+        [...new Set(nodesToNormalize)].forEach(parent => {
+            parent.normalize();
+        });
+    }
+
+    updateCurrentHighlight() {
+        // Remove current class from all highlights
+        this.searchResults.forEach(result => {
+            if (result && result.classList) {
+                result.classList.remove('current');
+            }
+        });
+        
+        if (this.currentSearchIndex >= 0 && this.currentSearchIndex < this.searchResults.length) {
+            const currentResult = this.searchResults[this.currentSearchIndex];
+            if (currentResult && currentResult.classList) {
+                currentResult.classList.add('current');
+                
+                // Scroll to the current result with better positioning
+                currentResult.scrollIntoView({
+                    behavior: 'smooth',
+                    block: 'center',
+                    inline: 'nearest'
+                });
+                
+                console.log(`Scrolled to result ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
+            }
+        }
+    }
+
+    updateSearchCounter() {
+        const counter = document.getElementById('searchCounter');
+        if (this.searchResults.length === 0) {
+            counter.textContent = '0/0';
+        } else {
+            counter.textContent = `${this.currentSearchIndex + 1}/${this.searchResults.length}`;
+        }
+
+        // Update button states
+        const prevBtn = document.getElementById('prevResult');
+        const nextBtn = document.getElementById('nextResult');
+        prevBtn.disabled = this.searchResults.length === 0;
+        nextBtn.disabled = this.searchResults.length === 0;
+    }
+
+    goToNextResult() {
+        if (this.searchResults.length === 0) return;
+        
+        this.currentSearchIndex = (this.currentSearchIndex + 1) % this.searchResults.length;
+        console.log(`Going to next result: ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
+        this.updateCurrentHighlight();
+        this.updateChatSearchCounter();
+        this.updateSearchCounter(); // Update overlay counter if visible
+    }
+
+    goToPreviousResult() {
+        if (this.searchResults.length === 0) return;
+        
+        this.currentSearchIndex = this.currentSearchIndex <= 0 
+            ? this.searchResults.length - 1 
+            : this.currentSearchIndex - 1;
+        console.log(`Going to previous result: ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
+        this.updateCurrentHighlight();
+        this.updateChatSearchCounter();
+        this.updateSearchCounter(); // Update overlay counter if visible
+    }
+}
+
+// Initialize the application
+const chatReader = new GitHubCopilotChatReader();
+
+// Add instruction for real implementation
+console.log(`
+GitHub Copilot Chat Reader - Demo Mode
+
+This is currently running in demo mode with mock data.
+
+To implement the real functionality, you would need to:
+
+1. Use Electron or a similar framework to access the file system
+2. Scan the VS Code workspace storage directory: 
+   ~/Library/Application Support/Code/User/workspaceStorage/
+3. Look for folders containing 'chatSessions' subdirectories
+4. Parse the JSON files in those directories
+5. Extract workspace information from workspace.json files
+
+The basic structure is ready - you just need to replace the 
+scanWorkspaceStorage() method with actual file system access.
+`);
