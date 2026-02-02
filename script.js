@@ -523,24 +523,50 @@ class GitHubCopilotChatReader {
                 // Handle response array or object
                 if (request.response) {
                     const responses = Array.isArray(request.response) ? request.response : [request.response];
+                    let currentMessage = '';
+                    
                     for (const response of responses) {
-                        // First, add any text content from the response
-                        const content = extractContent(response.message) || extractContent(response);
-                        if (content) {
-                            messages.push({
-                                type: 'assistant',
-                                content: content
-                            });
+                        // Handle different response kinds
+                        if (response.kind === 'inlineReference' && response.inlineReference) {
+                            // Add inline code reference
+                            currentMessage += `\`${response.inlineReference.name}\``;
+                        } else if (response.kind === 'codeblockUri' && response.uri) {
+                            // Add file reference for edits
+                            const fileName = response.uri.fsPath ? response.uri.fsPath.split('/').pop() : 'file';
+                            currentMessage += `\n\n**Edited** ${fileName}`;
+                        } else if (response.kind === 'textEditGroup') {
+                            // Skip the actual edit content, just note that an edit happened
+                            continue;
+                        } else if (response.kind === 'toolInvocationSerialized' || response.kind === 'prepareToolInvocation') {
+                            // Skip tool invocation metadata
+                            continue;
+                        } else if (response.value && typeof response.value === 'string') {
+                            // Regular text content
+                            currentMessage += response.value;
+                        } else {
+                            // Fallback to extractContent
+                            const content = extractContent(response.message) || extractContent(response);
+                            if (content) {
+                                currentMessage += content;
+                            }
                         }
                         
-                        // Then, check for terminal commands in toolCalls
+                        // Check for terminal commands in toolCalls
                         if (response.toolCalls && Array.isArray(response.toolCalls)) {
+                            // Flush current message before adding tool calls
+                            if (currentMessage.trim()) {
+                                messages.push({
+                                    type: 'assistant',
+                                    content: currentMessage.trim()
+                                });
+                                currentMessage = '';
+                            }
+                            
                             for (const toolCall of response.toolCalls) {
                                 if (toolCall.name === 'run_in_terminal' && toolCall.arguments) {
                                     try {
                                         const args = JSON.parse(toolCall.arguments);
                                         if (args.command) {
-                                            // Add the command as a code block
                                             messages.push({
                                                 type: 'assistant',
                                                 content: `\`\`\`bash\n${args.command}\n\`\`\``
@@ -552,6 +578,14 @@ class GitHubCopilotChatReader {
                                 }
                             }
                         }
+                    }
+                    
+                    // Flush any remaining message content
+                    if (currentMessage.trim()) {
+                        messages.push({
+                            type: 'assistant',
+                            content: currentMessage.trim()
+                        });
                     }
                 }
                 
