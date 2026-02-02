@@ -524,12 +524,65 @@ class GitHubCopilotChatReader {
                 if (request.response) {
                     const responses = Array.isArray(request.response) ? request.response : [request.response];
                     for (const response of responses) {
+                        // First, add any text content from the response
                         const content = extractContent(response.message) || extractContent(response);
                         if (content) {
                             messages.push({
                                 type: 'assistant',
                                 content: content
                             });
+                        }
+                        
+                        // Then, check for terminal commands in toolCalls
+                        if (response.toolCalls && Array.isArray(response.toolCalls)) {
+                            for (const toolCall of response.toolCalls) {
+                                if (toolCall.name === 'run_in_terminal' && toolCall.arguments) {
+                                    try {
+                                        const args = JSON.parse(toolCall.arguments);
+                                        if (args.command) {
+                                            // Add the command as a code block
+                                            messages.push({
+                                                type: 'assistant',
+                                                content: `\`\`\`bash\n${args.command}\n\`\`\``
+                                            });
+                                        }
+                                    } catch (e) {
+                                        console.error('Error parsing toolCall arguments:', e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                // Check for toolCallRounds in result.metadata (newer format)
+                if (request.result && request.result.metadata && request.result.metadata.toolCallRounds) {
+                    for (const round of request.result.metadata.toolCallRounds) {
+                        // Add the response text first
+                        if (round.response) {
+                            messages.push({
+                                type: 'assistant',
+                                content: round.response
+                            });
+                        }
+                        
+                        // Then add terminal commands from toolCalls
+                        if (round.toolCalls && Array.isArray(round.toolCalls)) {
+                            for (const toolCall of round.toolCalls) {
+                                if (toolCall.name === 'run_in_terminal' && toolCall.arguments) {
+                                    try {
+                                        const args = JSON.parse(toolCall.arguments);
+                                        if (args.command) {
+                                            messages.push({
+                                                type: 'assistant',
+                                                content: `\`\`\`bash\n${args.command}\n\`\`\``
+                                            });
+                                        }
+                                    } catch (e) {
+                                        console.error('Error parsing toolCall arguments in toolCallRounds:', e);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
