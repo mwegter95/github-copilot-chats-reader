@@ -94,15 +94,109 @@ class GitHubCopilotChatReader {
         try {
             const chatSessions = [];
             const titleMap = new Map(); // Store titles found in editing sessions
+            const workspaceMap = new Map(); // Store workspace names found in workspace.json files
             let processedFiles = 0;
             let chatFiles = 0;
             
+            // Convert FileList to Array
+            const fileArray = Array.from(files);
+            
+            console.log(`\n=== STARTING FILE PROCESSING ===`);
+            console.log(`Total files to process: ${fileArray.length}`);
+            
+            // Debug: Show some file paths to understand structure
+            console.log('Sample file paths:');
+            fileArray.slice(0, 10).forEach(file => {
+                console.log(`  ${file.webkitRelativePath}`);
+            });
+            console.log('===============================\n');
+            
             // Show file info
             fileInfo.style.display = 'block';
-            fileInfo.textContent = `Processing ${files.length} files from workspace storage...`;
+            fileInfo.textContent = `Processing ${fileArray.length} files from workspace storage...`;
             
-            // First pass: Look for titles in chatEditingSessions folders
-            for (const file of files) {
+            // First pass: Look for workspace.json files to get actual project names
+            let workspaceFilesFound = 0;
+            for (const file of fileArray) {
+                if (file.name === 'workspace.json') {
+                    workspaceFilesFound++;
+                    try {
+                        const content = await this.readFileAsText(file);
+                        const workspaceData = JSON.parse(content);
+                        
+                        // Extract workspace hash from path
+                        const pathParts = file.webkitRelativePath.split('/');
+                        const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+                        
+                        console.log(`\n=== WORKSPACE.JSON DEBUG for ${file.webkitRelativePath} ===`);
+                        console.log('Workspace hash from path:', workspaceHash);
+                        console.log('Full workspace data:', workspaceData);
+                        console.log('workspaceData.folder:', workspaceData.folder);
+                        console.log('workspaceData.workspace:', workspaceData.workspace);
+                        console.log('workspaceData keys:', Object.keys(workspaceData));
+                        
+                        let folderName = null;
+                        
+                        if (workspaceHash) {
+                            // Try multiple extraction methods
+                            if (workspaceData.folder) {
+                                // Original method - extract from folder path
+                                const folderPath = workspaceData.folder;
+                                folderName = folderPath.split('/').pop() || folderPath.split('\\\\').pop();
+                                
+                                // Handle URI format (like file:///path/to/folder)
+                                if (folderPath.startsWith('file://')) {
+                                    const url = new URL(folderPath);
+                                    folderName = url.pathname.split('/').pop();
+                                }
+                            } else if (workspaceData.workspace) {
+                                // New method - extract from workspace file path
+                                const workspacePath = workspaceData.workspace;
+                                console.log('Extracting from workspace path:', workspacePath);
+                                
+                                try {
+                                    if (workspacePath.startsWith('file://')) {
+                                        // Handle URL format: file:///Users/user/Documents/projects/project-name.code-workspace
+                                        const url = new URL(workspacePath);
+                                        const pathname = decodeURIComponent(url.pathname);
+                                        const fileName = pathname.split('/').pop();
+                                        // Remove .code-workspace extension to get project name
+                                        folderName = fileName.replace(/\\.code-workspace$/, '');
+                                        console.log('Extracted from URL:', pathname, '->', fileName, '->', folderName);
+                                    } else {
+                                        // Handle regular path
+                                        const fileName = workspacePath.split('/').pop() || workspacePath.split('\\\\').pop();
+                                        folderName = fileName.replace(/\\.code-workspace$/, '');
+                                    }
+                                } catch (error) {
+                                    console.log('Error parsing workspace path:', error);
+                                    folderName = 'Unknown Project';
+                                }
+                            }
+                            
+                            folderName = folderName || 'Unknown Project';
+                            workspaceMap.set(workspaceHash, folderName);
+                            console.log(`Mapped workspace: ${workspaceHash} -> ${folderName}`);
+                        } else {
+                            console.log(`Skipped workspace: missing hash`);
+                        }
+                        console.log('=================================\n');
+                    } catch (error) {
+                        console.log(`Error parsing workspace.json ${file.webkitRelativePath}:`, error);
+                    }
+                }
+            }
+            
+            console.log(`\n=== WORKSPACE PROCESSING SUMMARY ===`);
+            console.log(`Found ${workspaceFilesFound} workspace.json files`);
+            console.log(`Successfully mapped ${workspaceMap.size} workspaces:`);
+            workspaceMap.forEach((name, hash) => {
+                console.log(`  ${hash} -> ${name}`);
+            });
+            console.log('====================================\n');
+            
+            // Second pass: Look for titles in chatEditingSessions folders
+            for (const file of fileArray) {
                 if (file.webkitRelativePath.includes('chatEditingSessions') && file.name.endsWith('.json')) {
                     try {
                         const content = await this.readFileAsText(file);
@@ -128,8 +222,8 @@ class GitHubCopilotChatReader {
                 }
             }
             
-            // Second pass: Process chat sessions
-            for (const file of files) {
+            // Third pass: Process chat sessions
+            for (const file of fileArray) {
                 processedFiles++;
                 
                 // Look for chat session JSON files
@@ -161,7 +255,18 @@ class GitHubCopilotChatReader {
                             const sessionId = file.name.replace('.json', '');
                             const storedTitle = titleMap.get(sessionId);
                             
-                            const chat = this.parseChatSession(chatData, file, storedTitle);
+                            // Get workspace info
+                            const pathParts = file.webkitRelativePath.split('/');
+                            const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+                            const workspaceName = workspaceHash ? workspaceMap.get(workspaceHash) : null;
+                            
+                            console.log(`\n=== CHAT PROCESSING ${file.name} ===`);
+                            console.log('Extracted workspace hash:', workspaceHash);
+                            console.log('Found workspace name:', workspaceName);
+                            console.log('Available workspace mappings:', Array.from(workspaceMap.entries()));
+                            console.log('=====================================\n');
+                            
+                            const chat = this.parseChatSession(chatData, file, storedTitle, workspaceName, workspaceHash);
                             if (chat) {
                                 chatSessions.push(chat);
                                 chatFiles++;
@@ -205,7 +310,7 @@ class GitHubCopilotChatReader {
         });
     }
 
-    parseChatSession(chatData, file, storedTitle = null) {
+    parseChatSession(chatData, file, storedTitle = null, workspaceName = null, workspaceHash = null) {
         try {
             if (!chatData.requests || chatData.requests.length === 0) {
                 return null;
@@ -224,9 +329,16 @@ class GitHubCopilotChatReader {
                 }
             }
             
-            // Extract workspace info from file path
+            // Use provided workspace info or extract from file path
             const pathParts = file.webkitRelativePath.split('/');
-            const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+            const extractedHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+            const finalWorkspaceHash = workspaceHash || extractedHash;
+            
+            // For workspace name, use the actual project name from workspace.json if available
+            const finalWorkspaceName = workspaceName || (finalWorkspaceHash ? `Workspace ${finalWorkspaceHash.substring(0, 8)}...` : 'Unknown');
+            
+            // The folder name should always be the workspaceStorage folder hash
+            const workspaceStorageFolder = finalWorkspaceHash;
             
             // Helper function to extract text content from various structures
             const extractContent = (obj) => {
@@ -434,7 +546,9 @@ class GitHubCopilotChatReader {
                 id: file.name.replace('.json', ''),
                 title: title,
                 timestamp: timestamp,
-                workspace: workspaceHash ? `Workspace ${workspaceHash.substring(0, 8)}...` : 'Unknown',
+                workspace: finalWorkspaceName,
+                workspaceHash: finalWorkspaceHash,
+                folderName: workspaceStorageFolder,
                 filePath: file.webkitRelativePath,
                 messages: messages
             };
@@ -534,6 +648,7 @@ class GitHubCopilotChatReader {
                     <div class="chat-item-title">${this.escapeHtml(chat.title)}</div>
                     <div class="chat-item-date">${date}</div>
                     <div class="chat-item-workspace">${this.escapeHtml(chat.workspace)}</div>
+                    <div class="chat-item-folder">📁 ${this.escapeHtml(chat.folderName || 'Unknown')}</div>
                 </div>
             `;
         }).join('');
@@ -576,6 +691,15 @@ class GitHubCopilotChatReader {
         
         document.getElementById('chatDate').textContent = date;
         document.getElementById('chatWorkspace').textContent = `Workspace: ${chat.workspace}`;
+        
+        // Display the workspaceStorage folder name
+        const folderElement = document.getElementById('chatFolder');
+        if (chat.folderName) {
+            folderElement.textContent = `Storage Folder: ${chat.folderName}`;
+            folderElement.style.display = 'block';
+        } else {
+            folderElement.style.display = 'none';
+        }
         
         const chatContent = document.getElementById('chatContent');
         chatContent.innerHTML = chat.messages.map(message => {

@@ -191,6 +191,17 @@ header p {
     display: inline-block;
 }
 
+.chat-item-folder {
+    font-size: 0.8rem;
+    color: #6a9955;
+    background-color: #22442230;
+    padding: 0.3rem 0.6rem;
+    border-radius: 12px;
+    display: inline-block;
+    margin-top: 0.3rem;
+    font-weight: 500;
+}
+
 /* Chat viewer */
 .chat-header {
     padding: 1rem 2rem;
@@ -256,6 +267,14 @@ header p {
     gap: 1rem;
     font-size: 0.9rem;
     color: #999999;
+}
+
+.chat-folder {
+    font-size: 0.9rem;
+    color: #6a9955;
+    margin-top: 0.5rem;
+    font-weight: 500;
+    padding: 0.3rem 0;
 }
 
 .chat-content {
