@@ -17,14 +17,18 @@
             <!-- Left panel: Chat list -->
             <div class="chat-list-panel">
                 <div class="search-section">
-                    <input type="text" id="searchInput" placeholder="Search chats...">
-                    <input type="file" id="fileInput" webkitdirectory directory multiple style="display: none;">
-                    <button id="loadRealChatsBtn">Select Workspace Storage Folder</button>
-                    <div class="workspace-path">
-                        <small>~/Library/Application Support/Code/User/workspaceStorage/</small>
+                    <div class="search-mode-toggle vertical small">
+                        <button class="mode-btn active" id="textModeBtn" data-mode="text">Text</button>
+                        <button class="mode-btn" id="regexModeBtn" data-mode="regex">Regex</button>
                     </div>
-                    <div class="file-info" id="fileInfo"></div>
+                    <input type="text" id="searchInput" placeholder="Search chats..." style="flex: 1;">
                 </div>
+                <input type="file" id="fileInput" webkitdirectory directory multiple style="display: none;">
+                <button id="loadRealChatsBtn">Select Workspace Storage Folder</button>
+                <div class="workspace-path">
+                    <small>~/Library/Application Support/Code/User/workspaceStorage/</small>
+                </div>
+                <div class="file-info" id="fileInfo"></div>
                 
                 <div class="stats">
                     <span id="chatCount">0 chats found</span>
@@ -41,6 +45,10 @@
                     <div class="chat-header-top">
                         <h2 id="chatTitle">Select a chat to view</h2>
                         <div class="chat-search-box" id="chatSearchBox" style="display: none;">
+                            <div class="search-mode-toggle">
+                                <button class="mode-btn active" id="chatSearchTextModeBtn" data-mode="text">Text</button>
+                                <button class="mode-btn" id="chatSearchRegexModeBtn" data-mode="regex">Regex</button>
+                            </div>
                             <input type="text" id="chatSearchInput" placeholder="Search in this chat...">
                             <button id="chatSearchPrev">↑</button>
                             <button id="chatSearchNext">↓</button>
@@ -57,6 +65,10 @@
                 
                 <!-- In-chat search overlay -->
                 <div class="in-chat-search" id="inChatSearch">
+                    <div class="search-mode-toggle">
+                        <button class="mode-btn active" id="overlayTextModeBtn" data-mode="text">Text</button>
+                        <button class="mode-btn" id="overlayRegexModeBtn" data-mode="regex">Regex</button>
+                    </div>
                     <input type="text" id="inChatSearchInput" placeholder="Search in chat...">
                     <button id="prevResult">↑</button>
                     <button id="nextResult">↓</button>

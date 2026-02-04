@@ -6,6 +6,8 @@ class GitHubCopilotChatReader {
         this.currentSearchTerm = '';
         this.searchResults = [];
         this.currentSearchIndex = -1;
+        this.searchMode = 'text'; // 'text' or 'regex'
+        this.overlaySearchMode = 'text'; // 'text' or 'regex'
         this.init();
     }
 
@@ -36,6 +38,14 @@ class GitHubCopilotChatReader {
         document.getElementById('chatSearchPrev').addEventListener('click', () => this.goToPreviousResult());
         document.getElementById('chatSearchNext').addEventListener('click', () => this.goToNextResult());
         document.getElementById('chatSearchClear').addEventListener('click', () => this.clearChatSearch());
+        
+        // Mode toggle buttons
+        document.getElementById('textModeBtn').addEventListener('click', () => this.setSearchMode('text'));
+        document.getElementById('regexModeBtn').addEventListener('click', () => this.setSearchMode('regex'));
+        document.getElementById('chatSearchTextModeBtn').addEventListener('click', () => this.setChatSearchMode('text'));
+        document.getElementById('chatSearchRegexModeBtn').addEventListener('click', () => this.setChatSearchMode('regex'));
+        document.getElementById('overlayTextModeBtn').addEventListener('click', () => this.setOverlaySearchMode('text'));
+        document.getElementById('overlayRegexModeBtn').addEventListener('click', () => this.setOverlaySearchMode('regex'));
         
         // In-chat search events (overlay)\n        document.getElementById('inChatSearchInput').addEventListener('input', (e) => this.performInChatSearch(e.target.value));
         document.getElementById('inChatSearchInput').addEventListener('keydown', (e) => {
@@ -694,20 +704,15 @@ class GitHubCopilotChatReader {
     }
 
     filterChats(searchTerm) {
-        const term = searchTerm.toLowerCase().trim();
-        
-        if (!term) {
-            this.filteredChats = [...this.chats];
-        } else {
-            this.filteredChats = this.chats.filter(chat =>
-                chat.title.toLowerCase().includes(term) ||
-                chat.workspace.toLowerCase().includes(term) ||
-                chat.messages.some(msg => 
-                    msg.content.toLowerCase().includes(term)
-                )
-            );
-        }
-        
+        this.currentSearchTerm = searchTerm;
+        const isRegexMode = this.searchMode === 'regex';
+        const regex = isRegexMode ? new RegExp(searchTerm, 'i') : null;
+
+        this.filteredChats = this.chats.filter(chat => {
+            const content = chat.messages.map(msg => msg.content).join(' ');
+            return isRegexMode ? regex.test(content) : content.toLowerCase().includes(searchTerm.toLowerCase());
+        });
+
         this.renderChatList();
         this.updateChatCount();
     }
@@ -851,29 +856,85 @@ class GitHubCopilotChatReader {
 
     // Dedicated chat search (in header)
     performChatSearch(searchTerm) {
-        this.currentSearchTerm = searchTerm.toLowerCase().trim();
-        this.clearSearchHighlights();
-        this.searchResults = [];
-        this.currentSearchIndex = -1;
+        try {
+            this.currentSearchTerm = searchTerm.trim();
+            this.clearSearchHighlights();
+            this.searchResults = [];
+            this.currentSearchIndex = -1;
 
-        if (!this.currentSearchTerm || !this.selectedChat) {
+            if (!this.currentSearchTerm || !this.selectedChat) {
+                this.updateChatSearchCounter();
+                return;
+            }
+
+            let regex;
+            let pattern = this.currentSearchTerm;
+            
+            if (this.searchMode === 'regex') {
+                // Regex mode - use pattern as-is
+                try {
+                    regex = new RegExp(pattern, 'gi');
+                } catch (e) {
+                    console.error('Invalid regex:', e);
+                    alert('Invalid regex pattern: ' + e.message);
+                    this.updateChatSearchCounter();
+                    return;
+                }
+            } else {
+                // Plain text search - escape special regex characters
+                const escapedPattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                regex = new RegExp(escapedPattern, 'gi');
+            }
+
+            this.highlightSearchTerms(regex);
             this.updateChatSearchCounter();
-            return;
-        }
 
-        this.highlightSearchTerms();
-        this.updateChatSearchCounter();
-
-        // Go to first result if any found
-        if (this.searchResults.length > 0) {
-            this.currentSearchIndex = 0;
-            this.updateCurrentHighlight();
+            // Go to first result if any found
+            if (this.searchResults.length > 0) {
+                this.currentSearchIndex = 0;
+                this.updateCurrentHighlight();
+            }
+        } catch (error) {
+            console.error('Error performing chat search:', error);
         }
     }
 
     clearChatSearch() {
         document.getElementById('chatSearchInput').value = '';
         this.performChatSearch('');
+    }
+
+    setSearchMode(mode) {
+        this.searchMode = mode;
+        document.getElementById('textModeBtn').classList.toggle('active', mode === 'text');
+        document.getElementById('regexModeBtn').classList.toggle('active', mode === 'regex');
+
+        // Reapply the filter with the new mode
+        this.filterChats(this.currentSearchTerm);
+    }
+
+    setChatSearchMode(mode) {
+        this.searchMode = mode;
+        document.getElementById('chatSearchTextModeBtn').classList.toggle('active', mode === 'text');
+        document.getElementById('chatSearchRegexModeBtn').classList.toggle('active', mode === 'regex');
+
+        // Reapply the search with the new mode
+        const searchTerm = document.getElementById('chatSearchInput').value;
+        if (searchTerm) {
+            this.performChatSearch(searchTerm);
+        }
+    }
+
+    setOverlaySearchMode(mode) {
+        this.overlaySearchMode = mode;
+        document.getElementById('overlayTextModeBtn').classList.toggle('active', mode === 'text');
+        document.getElementById('overlayRegexModeBtn').classList.toggle('active', mode === 'regex');
+
+        // Reapply the search with the new mode
+        const searchTerm = document.getElementById('inChatSearchInput').value;
+        if (searchTerm) {
+            this.performInChatSearch(searchTerm);
+        }
     }
 
     updateChatSearchCounter() {
@@ -891,13 +952,13 @@ class GitHubCopilotChatReader {
         nextBtn.disabled = this.searchResults.length === 0;
     }
 
-    highlightSearchTerms() {
+    highlightSearchTerms(regex) {
         const chatContent = document.getElementById('chatContent');
-        
+
         // Clear any existing highlights first
         this.clearSearchHighlights();
-        
-        if (!this.currentSearchTerm) {
+
+        if (!regex) {
             return;
         }
 
@@ -911,12 +972,14 @@ class GitHubCopilotChatReader {
                     if (node.parentElement && node.parentElement.classList.contains('search-highlight')) {
                         return NodeFilter.FILTER_REJECT;
                     }
-                    // Only accept text nodes that contain our search term
-                    if (node.nodeValue && node.nodeValue.toLowerCase().includes(this.currentSearchTerm)) {
+                    // Reset regex lastIndex before testing (important for global flag)
+                    regex.lastIndex = 0;
+                    // Only accept text nodes that match the regex
+                    if (node.nodeValue && regex.test(node.nodeValue)) {
                         return NodeFilter.FILTER_ACCEPT;
                     }
                     return NodeFilter.FILTER_REJECT;
-                }.bind(this)
+                }
             },
             false
         );
@@ -927,17 +990,58 @@ class GitHubCopilotChatReader {
             textNodes.push(node);
         }
 
-        // Process each text node that contains our search term
+        // Process each text node that matches the regex
         textNodes.forEach(textNode => {
-            if (textNode.parentElement && !textNode.parentElement.classList.contains('search-highlight')) {
-                this.highlightTextInNode(textNode, this.currentSearchTerm);
+            const parent = textNode.parentNode;
+            const text = textNode.nodeValue;
+            const fragment = document.createDocumentFragment();
+
+            let lastIndex = 0;
+            let match;
+            let matchCount = 0;
+            const MAX_MATCHES_PER_NODE = 100; // Prevent infinite loops
+
+            // Reset regex before starting
+            regex.lastIndex = 0;
+
+            while ((match = regex.exec(text)) !== null && matchCount < MAX_MATCHES_PER_NODE) {
+                matchCount++;
+                
+                // Prevent infinite loop on zero-width matches
+                if (match.index === regex.lastIndex) {
+                    regex.lastIndex++;
+                    continue;
+                }
+
+                // Add text before match
+                if (match.index > lastIndex) {
+                    fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+                }
+
+                // Add highlighted match
+                const mark = document.createElement('span');
+                mark.className = 'search-highlight';
+                mark.textContent = match[0];
+                fragment.appendChild(mark);
+
+                lastIndex = match.index + match[0].length;
+            }
+
+            // Add remaining text
+            if (lastIndex < text.length) {
+                fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
+            }
+
+            // Only replace if we actually found matches
+            if (fragment.childNodes.length > 0) {
+                parent.replaceChild(fragment, textNode);
             }
         });
 
         // Collect all highlighted elements after highlighting
         this.searchResults = Array.from(chatContent.querySelectorAll('.search-highlight'));
-        
-        console.log(`Found ${this.searchResults.length} search results for "${this.currentSearchTerm}"`);
+
+        console.log(`Found ${this.searchResults.length} search results for pattern: ${regex}`);
     }
 
     openInChatSearch() {
@@ -958,26 +1062,48 @@ class GitHubCopilotChatReader {
     }
 
     performInChatSearch(searchTerm) {
-        // Clear dedicated search when using overlay
-        document.getElementById('chatSearchInput').value = '';
-        
-        this.currentSearchTerm = searchTerm.toLowerCase().trim();
-        this.clearSearchHighlights();
-        this.searchResults = [];
-        this.currentSearchIndex = -1;
+        try {
+            document.getElementById('chatSearchInput').value = '';
 
-        if (!this.currentSearchTerm || !this.selectedChat) {
+            this.currentSearchTerm = searchTerm.trim();
+            this.clearSearchHighlights();
+            this.searchResults = [];
+            this.currentSearchIndex = -1;
+
+            if (!this.currentSearchTerm || !this.selectedChat) {
+                this.updateSearchCounter();
+                return;
+            }
+
+            let regex;
+            let pattern = this.currentSearchTerm;
+            
+            if (this.overlaySearchMode === 'regex') {
+                // Regex mode - use pattern as-is
+                try {
+                    regex = new RegExp(pattern, 'gi');
+                } catch (e) {
+                    console.error('Invalid regex:', e);
+                    alert('Invalid regex pattern: ' + e.message);
+                    this.updateSearchCounter();
+                    return;
+                }
+            } else {
+                // Plain text search - escape special regex characters
+                const escapedPattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                regex = new RegExp(escapedPattern, 'gi');
+            }
+
+            this.highlightSearchTerms(regex);
             this.updateSearchCounter();
-            return;
-        }
 
-        this.highlightSearchTerms();
-        this.updateSearchCounter();
-
-        // Go to first result if any found
-        if (this.searchResults.length > 0) {
-            this.currentSearchIndex = 0;
-            this.updateCurrentHighlight();
+            // Go to first result if any found
+            if (this.searchResults.length > 0) {
+                this.currentSearchIndex = 0;
+                this.updateCurrentHighlight();
+            }
+        } catch (error) {
+            console.error('Error performing in-chat search:', error);
         }
     }
 

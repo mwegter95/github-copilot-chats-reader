@@ -65,6 +65,9 @@ header p {
 .search-section {
     padding: 1rem;
     border-bottom: 1px solid #3e3e42;
+    display: flex;
+    align-items: center; /* Align items on the same row */
+    gap: 0.5rem; /* Add spacing between the buttons and the search box */
 }
 
 .search-section input {
@@ -88,6 +91,39 @@ header p {
     transition: background-color 0.2s;
     margin-bottom: 0.5rem;
 }
+
+.search-mode-toggle {
+    display: flex;
+    gap: 0.5rem; /* Add space between buttons */
+    background: none; /* Make container invisible */
+    border: none; /* Remove border */
+}
+
+.mode-btn {
+    background-color: #3c3c3c; /* Default greyed-out background */
+    color: #999999; /* Default greyed-out text */
+    border: 1px solid #555555;
+    border-radius: 3px;
+    padding: 0.3rem 0.6rem;
+    cursor: pointer;
+    font-size: 0.75rem;
+    transition: all 0.2s;
+}
+
+.mode-btn:hover {
+    background-color: #464646; /* Slightly darker grey on hover */
+    color: #cccccc;
+}
+
+.mode-btn.active {
+    background-color: #0e639c; /* Blue background when active */
+    color: #ffffff; /* White text when active */
+}
+
+.mode-btn.inactive {
+        background-color: #3c3c3c; /* Greyed-out background */
+        color: #999999; /* Greyed-out text */
+    }
 
 .workspace-path {
     text-align: center;
@@ -136,6 +172,43 @@ header p {
     background-color: #555555;
     cursor: not-allowed;
 }
+
+.search-mode-toggle.vertical {
+        display: flex;
+        flex-direction: column; /* Stack buttons vertically */
+        margin-right: 0.5rem; /* Add spacing to the right of the buttons */
+    }
+
+.search-mode-toggle.small {
+        display: flex;
+        flex-direction: column; /* Stack buttons vertically */
+        margin-right: 0.5rem; /* Add spacing to the right of the buttons */
+        gap: 0.2rem; /* Reduce vertical space between buttons */
+        align-self: flex-start; /* Ensure only the buttons are moved */
+        background: none; /* Remove grey box */
+        border: none; /* Remove border */
+    }
+
+.search-mode-toggle.small .mode-btn {
+        font-size: 0.7rem; /* Make the buttons smaller */
+        padding: 0.2rem 0.4rem; /* Adjust padding for smaller size */
+        background-color: #3c3c3c; /* Default greyed-out background */
+        color: #999999; /* Default greyed-out text */
+        border: 1px solid #555555;
+        border-radius: 3px;
+        cursor: pointer;
+        transition: all 0.2s;
+    }
+
+.search-mode-toggle.small .mode-btn:hover {
+        background-color: #464646; /* Slightly darker grey on hover */
+        color: #cccccc;
+    }
+
+.search-mode-toggle.small .mode-btn.active {
+        background-color: #0e639c; /* Blue background when active */
+        color: #ffffff; /* White text when active */
+    }
 
 /* Stats */
 .stats {
@@ -232,7 +305,7 @@ header p {
     width: 200px;
 }
 
-.chat-search-box button {
+.chat-search-box button:not(.mode-btn) {
     background-color: #0e639c;
     color: white;
     border: none;
@@ -242,11 +315,11 @@ header p {
     font-size: 0.8rem;
 }
 
-.chat-search-box button:hover {
+.chat-search-box button:not(.mode-btn):hover {
     background-color: #1177bb;
 }
 
-.chat-search-box button:disabled {
+.chat-search-box button:not(.mode-btn):disabled {
     background-color: #555555;
     cursor: not-allowed;
 }
@@ -453,7 +526,7 @@ header p {
     width: 150px;
 }
 
-.in-chat-search button {
+.in-chat-search button:not(.mode-btn) {
     background-color: #0e639c;
     color: white;
     border: none;
@@ -463,13 +536,23 @@ header p {
     font-size: 0.8rem;
 }
 
-.in-chat-search button:hover {
+.in-chat-search button:not(.mode-btn):hover {
     background-color: #1177bb;
 }
 
-.in-chat-search button:disabled {
+.in-chat-search button:not(.mode-btn):disabled {
     background-color: #555555;
     cursor: not-allowed;
+}
+
+.in-chat-search .mode-btn {
+    background-color: #3c3c3c !important; /* Default greyed-out background */
+    color: #999999 !important; /* Default greyed-out text */
+}
+
+.in-chat-search .mode-btn.active {
+    background-color: #0e639c !important; /* Blue background when active */
+    color: #ffffff !important; /* White text when active */
 }
 
 .search-counter {
@@ -493,3 +576,17 @@ header p {
         max-height: 40vh;
     }
 }
+
+#loadRealChatsBtn {
+        background-color: #0e639c; /* Restore button-like styling */
+        color: white;
+        border: none;
+        border-radius: 4px;
+        padding: 0.5rem 1rem;
+        cursor: pointer;
+        transition: background-color 0.2s;
+    }
+
+    #loadRealChatsBtn:hover {
+        background-color: #1177bb; /* Slightly darker blue on hover */
+    }
