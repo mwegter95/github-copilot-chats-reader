@@ -97,7 +97,19 @@ The current implementation includes:
 - ✅ Search and filtering functionality  
 - ✅ Proper message formatting with code highlighting
 - ✅ Responsive design
-- ❌ File system access (requires Electron or server-side component)
+- ✅ Optional local watcher: `tools/watch-server.js` provides a small server that scans a folder and notifies the UI of changes.
+   - Install dependencies: `npm install`
+   - Run the watcher for a folder (option A — direct):
+      ```bash
+      node tools/watch-server.js "/path/to/workspaceStorage"
+      ```
+   - Or set the `WATCH_PATH` env var (option B) and use the npm script:
+      ```bash
+      WATCH_PATH="/path/to/workspaceStorage" npm run watch-server
+      # or with nodemon for dev
+      WATCH_PATH="/path/to/workspaceStorage" npm run watch-server:dev
+      ```
+   - The watcher serves files at `http://localhost:3001/workspace-files` and notifies via WebSocket on `ws://localhost:3001`.
 
 ## Contributing
 

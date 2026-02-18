@@ -1,0 +1,24 @@
+{
+  "name": "old-chats-reader-github-copilot",
+  "version": "1.0.0",
+  "description": "Static UI to browse GitHub Copilot chat history with optional local watcher",
+  "main": "index.js",
+  "scripts": {
+    "watch-server": "node tools/watch-server.js",
+    "watch-server:dev": "nodemon --watch tools/watch-server.js --exec \"node tools/watch-server.js .\"",
+    "serve": "live-server --port=5500 --quiet",
+    "start": "concurrently \"npm:serve\" \"npm:watch-server:dev\""
+  },
+  "dependencies": {
+    "chokidar": "^3.5.3",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "ws": "^8.13.0"
+  }
+  ,
+  "devDependencies": {
+    "concurrently": "^8.2.0",
+    "nodemon": "^2.0.22",
+    "live-server": "^1.2.2"
+  }
+}

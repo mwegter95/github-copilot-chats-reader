@@ -8,6 +8,11 @@ class GitHubCopilotChatReader {
         this.currentSearchIndex = -1;
         this.searchMode = 'text'; // 'text' or 'regex'
         this.overlaySearchMode = 'text'; // 'text' or 'regex'
+        // watcher websocket state
+        this.watcherWS = null;
+        this.watcherReconnectDelay = 1000;
+        this.watcherDebounceTimer = null;
+        this.watcherReconnectAttempts = 0;
         this.init();
     }
 
@@ -16,6 +21,8 @@ class GitHubCopilotChatReader {
         this.updateChatCount();
         // Auto-trigger folder selection on first visit
         this.showInitialMessage();
+        // Attempt to connect to a local watcher server (optional)
+        this.connectToWatcher();
     }
 
     bindEvents() {
@@ -32,6 +39,26 @@ class GitHubCopilotChatReader {
                     this.goToPreviousResult();
                 } else {
                     this.goToNextResult();
+                }
+
+                // Attempt automatic resolution: collect unique top-level segments and ask server to find workspaceStorage
+                try {
+                    const segments = Array.from(new Set(fileArray.map(f => (f.webkitRelativePath || '').split('/')[0]).filter(Boolean)));
+                    if (segments.length > 0) {
+                        fetch('http://localhost:3001/find-watch-path', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ segments })
+                        }).then(async res => {
+                            if (!res.ok) return;
+                            const data = await res.json();
+                            if (data.ok && data.path) {
+                                fileInfo.textContent += ` — Watcher auto-set to ${data.path}`;
+                            }
+                        }).catch(() => {});
+                    }
+                } catch (e) {
+                    // ignore
                 }
             }
         });
@@ -300,6 +327,38 @@ class GitHubCopilotChatReader {
             this.updateChatCount();
             
             fileInfo.textContent = `✅ Loaded ${chatSessions.length} chat sessions from ${files.length} files`;
+
+            // Prompt user to set the local watcher to this folder so hot-updates will target it.
+            try {
+                let suggested = '';
+                if (fileArray && fileArray.length > 0 && fileArray[0].webkitRelativePath.includes('workspaceStorage')) {
+                    suggested = '~/Library/Application Support/Code/User/workspaceStorage';
+                }
+                const watchPath = prompt('Enter absolute path to the folder to watch for live updates (leave blank to skip):', suggested);
+                if (watchPath && watchPath.trim()) {
+                    // If the user supplied an absolute path, set it directly
+                    fetch('http://localhost:3001/set-watch-path', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: watchPath.trim() })
+                    }).then(async (res) => {
+                        try {
+                            const data = await res.json();
+                            if (res.ok && data.ok) {
+                                fileInfo.textContent += ` — Watcher set to ${data.path}`;
+                            } else {
+                                fileInfo.textContent += ` — Watcher not set: ${data.error || JSON.stringify(data)}`;
+                            }
+                        } catch (e) {
+                            fileInfo.textContent += ' — Watcher response parse error';
+                        }
+                    }).catch((e) => {
+                        fileInfo.textContent += ` — Could not contact watcher: ${e.message}`;
+                    });
+                }
+            } catch (e) {
+                // ignore prompt failures
+            }
             
         } catch (error) {
             console.error('Error processing files:', error);
@@ -1247,6 +1306,237 @@ class GitHubCopilotChatReader {
         this.updateCurrentHighlight();
         this.updateChatSearchCounter();
         this.updateSearchCounter(); // Update overlay counter if visible
+    }
+
+    // --- Hot-reload / watcher integration ---
+    connectToWatcher() {
+        const url = 'ws://localhost:3001';
+        const tryConnect = () => {
+            try {
+                this.watcherWS = new WebSocket(url);
+                this.watcherWS.addEventListener('open', () => {
+                    console.log('Connected to local watcher at', url);
+                    this.watcherReconnectAttempts = 0;
+                    // request initial file list
+                    this.fetchWorkspaceFiles();
+                });
+
+                this.watcherWS.addEventListener('message', (evt) => {
+                    try {
+                        const msg = JSON.parse(evt.data);
+                        console.log('Watcher message:', msg.type);
+                        if (msg.type === 'changed' || msg.type === 'ready') {
+                            // debounce fetches to coalesce rapid events
+                            if (this.watcherDebounceTimer) clearTimeout(this.watcherDebounceTimer);
+                            this.watcherDebounceTimer = setTimeout(() => {
+                                this.fetchWorkspaceFiles();
+                                this.watcherDebounceTimer = null;
+                            }, 250);
+                        }
+                    } catch (e) {
+                        console.error('Error parsing watcher message', e);
+                    }
+                });
+
+                this.watcherWS.addEventListener('close', (e) => {
+                    console.warn('Watcher websocket closed', e.code, e.reason);
+                    this.watcherWS = null;
+                    // reconnect with backoff
+                    const delay = Math.min(30000, this.watcherReconnectDelay * Math.pow(1.5, this.watcherReconnectAttempts));
+                    this.watcherReconnectAttempts++;
+                    setTimeout(tryConnect, delay);
+                });
+
+                this.watcherWS.addEventListener('error', (e) => {
+                    console.warn('Watcher websocket error', e);
+                });
+            } catch (e) {
+                console.warn('Could not connect to watcher websocket', e.message);
+                setTimeout(tryConnect, this.watcherReconnectDelay);
+            }
+        };
+
+        tryConnect();
+    }
+
+    async fetchWorkspaceFiles() {
+        try {
+            const res = await fetch('http://localhost:3001/workspace-files');
+            if (!res.ok) throw new Error('Failed to fetch workspace files');
+            const files = await res.json();
+            console.log(`Fetched ${files.length} files from watcher server`);
+            await this.handleServerFiles(files);
+        } catch (e) {
+            console.warn('Could not fetch workspace files from watcher server:', e.message);
+        }
+    }
+
+    // Process files supplied by the watcher server (array of {webkitRelativePath, name, content})
+    async handleServerFiles(filesArray) {
+        const loadButton = document.getElementById('loadRealChatsBtn');
+        const chatList = document.getElementById('chatList');
+        const fileInfo = document.getElementById('fileInfo');
+
+        loadButton.disabled = true;
+        loadButton.textContent = 'Processing...';
+        chatList.innerHTML = '<div class="loading"><div class="spinner"></div>Processing workspace storage...</div>';
+
+        try {
+            const titleMap = new Map();
+            const workspaceMap = new Map();
+            let processedFiles = 0;
+            let chatFiles = 0;
+
+            // Build quick lookup of existing chats
+            const existingById = new Map(this.chats.map(c => [c.id, c]));
+            const selectedId = this.selectedChat?.id;
+            let selectedPrevScroll = 0;
+            let selectedPrevScrollHeight = 0;
+            const chatContentEl = document.getElementById('chatContent');
+            if (chatContentEl && selectedId) {
+                selectedPrevScroll = chatContentEl.scrollTop;
+                selectedPrevScrollHeight = chatContentEl.scrollHeight;
+            }
+
+            // First pass: workspace.json
+            for (const file of filesArray) {
+                if (file.name === 'workspace.json') {
+                    try {
+                        const workspaceData = JSON.parse(file.content);
+                        const pathParts = file.webkitRelativePath.split('/');
+                        const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+                        let folderName = null;
+                        if (workspaceHash) {
+                            if (workspaceData.folder) {
+                                const folderPath = workspaceData.folder;
+                                folderName = folderPath.split('/').pop() || folderPath.split('\\').pop();
+                                if (folderPath.startsWith('file://')) {
+                                    const url = new URL(folderPath);
+                                    folderName = url.pathname.split('/').pop();
+                                }
+                            } else if (workspaceData.workspace) {
+                                const workspacePath = workspaceData.workspace;
+                                try {
+                                    if (workspacePath.startsWith('file://')) {
+                                        const url = new URL(workspacePath);
+                                        const pathname = decodeURIComponent(url.pathname);
+                                        const fileName = pathname.split('/').pop();
+                                        folderName = fileName.replace(/\.code-workspace$/, '');
+                                    } else {
+                                        const fileName = workspacePath.split('/').pop() || workspacePath.split('\\\\').pop();
+                                        folderName = fileName.replace(/\.code-workspace$/, '');
+                                    }
+                                } catch (e) {
+                                    folderName = 'Unknown Project';
+                                }
+                            }
+
+                            folderName = folderName || 'Unknown Project';
+                            workspaceMap.set(workspaceHash, folderName);
+                        }
+                    } catch (e) {
+                        // ignore
+                    }
+                }
+            }
+
+            // Second pass: titles in chatEditingSessions
+            for (const file of filesArray) {
+                if (file.webkitRelativePath.includes('chatEditingSessions') && file.name.endsWith('.json')) {
+                    try {
+                        const editingData = JSON.parse(file.content);
+                        const sessionId = file.name.replace('.json', '');
+                        let title = null;
+                        if (editingData.title) title = editingData.title;
+                        else if (editingData.name) title = editingData.name;
+                        else if (editingData.subject) title = editingData.subject;
+                        else if (editingData.sessionTitle) title = editingData.sessionTitle;
+                        if (title && typeof title === 'string' && title.trim()) {
+                            titleMap.set(sessionId, title.trim());
+                        }
+                    } catch (e) {}
+                }
+            }
+
+            // Third pass: chatSessions — merge/incrementally update
+            for (const file of filesArray) {
+                processedFiles++;
+                if (file.name.match(/^[a-f0-9-]+\.json$/) && file.webkitRelativePath.includes('chatSessions')) {
+                    try {
+                        const chatData = JSON.parse(file.content);
+                        if (chatData.requests && chatData.requests.length > 0) {
+                            const sessionId = file.name.replace('.json', '');
+                            const storedTitle = titleMap.get(sessionId);
+                            const pathParts = file.webkitRelativePath.split('/');
+                            const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
+                            const workspaceName = workspaceHash ? workspaceMap.get(workspaceHash) : null;
+
+                            const newChat = this.parseChatSession(chatData, file, storedTitle, workspaceName, workspaceHash);
+                            if (newChat) {
+                                chatFiles++;
+                                const existing = existingById.get(newChat.id);
+                                if (existing) {
+                                    // If message count increased, append only the new messages
+                                    if ((newChat.messages?.length || 0) > (existing.messages?.length || 0)) {
+                                        const prevLen = existing.messages.length;
+                                        const toAppend = newChat.messages.slice(prevLen);
+                                        existing.messages = existing.messages.concat(toAppend);
+                                        existing.timestamp = newChat.timestamp || existing.timestamp;
+                                        existing.title = newChat.title || existing.title;
+                                        existing.workspace = newChat.workspace || existing.workspace;
+
+                                        // If the currently selected chat was updated, re-render viewer and preserve scroll
+                                        if (selectedId === existing.id) {
+                                            this.renderChatViewer();
+                                            // restore scroll as close as possible
+                                            await new Promise(resolve => setTimeout(resolve, 20));
+                                            const newHeight = chatContentEl.scrollHeight || 0;
+                                            const clientH = chatContentEl.clientHeight || 0;
+                                            const desired = Math.min(selectedPrevScroll, Math.max(0, newHeight - clientH));
+                                            chatContentEl.scrollTop = desired;
+                                        }
+                                    } else {
+                                        // No message change, but maybe title/workspace changed
+                                        let changed = false;
+                                        if (existing.title !== newChat.title) { existing.title = newChat.title; changed = true; }
+                                        if (existing.workspace !== newChat.workspace) { existing.workspace = newChat.workspace; changed = true; }
+                                        if (changed) {
+                                            // update list rendering
+                                            this.renderChatList();
+                                        }
+                                    }
+                                } else {
+                                    // New chat — add to list
+                                    this.chats.push(newChat);
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        // ignore
+                    }
+                }
+
+                if (processedFiles % 50 === 0) {
+                    fileInfo.textContent = `Processed ${processedFiles}/${filesArray.length} files, found ${chatFiles} chats...`;
+                    await new Promise(resolve => setTimeout(resolve, 1));
+                }
+            }
+
+            // Sort chats and reapply filters without changing selection
+            this.chats.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            this.filterChats(this.currentSearchTerm || '');
+            this.updateChatCount();
+            fileInfo.textContent = `✅ Loaded ${chatFiles} chat sessions from watcher`;
+        } catch (error) {
+            console.error('Error processing server files:', error);
+            chatList.innerHTML = '<div class="loading">Error processing files from watcher.</div>';
+            fileInfo.textContent = '❌ Error processing files from watcher';
+        } finally {
+            loadButton.disabled = false;
+            loadButton.textContent = 'Select Workspace Storage Folder';
+            // Mark the todo item completed
+            try { window.__todoCompleted = true; } catch (e) {}
+        }
     }
 }
 
