@@ -8,6 +8,20 @@ const { WebSocketServer } = require('ws');
 const cors = require('cors');
 
 const PORT = process.env.PORT || 3001;
+// Logging verbosity: set WATCHER_VERBOSE=1 to enable verbose logs
+const VERBOSE = !!(process.env.WATCHER_VERBOSE && process.env.WATCHER_VERBOSE !== '0');
+
+function log(...args) {
+  if (VERBOSE) console.log(...args);
+}
+
+function info(...args) {
+  console.info(...args);
+}
+
+function debug(...args) {
+  if (VERBOSE) console.debug(...args);
+}
 // Allow the watched folder to be provided via env var, CLI arg, or fallback to cwd
 let rootDir = process.env.WATCH_PATH || process.argv[2] || process.cwd();
 
@@ -49,7 +63,7 @@ async function refreshFiles() {
   try {
     const list = await scanDir(rootDir);
     filesMap = new Map(list.map(f => [f.webkitRelativePath, f]));
-    console.log(`Scanned ${list.length} JSON files under ${rootDir}`);
+    info(`Scanned ${list.length} JSON files under ${rootDir}`);
   } catch (e) {
     console.error('Error scanning files:', e);
   }
@@ -109,7 +123,7 @@ async function startWatcher(dir) {
   }
   watcher = chokidar.watch(dir, { ignoreInitial: true, persistent: true, depth: 10 });
   const notify = async (event, p) => {
-    console.log(`FS event: ${event} -> ${p}`);
+    log(`FS event: ${event} -> ${p}`);
     try {
       if (event === 'add' || event === 'change') {
         await addOrUpdateFile(p);
@@ -140,7 +154,7 @@ async function startWatcher(dir) {
     .on('unlink', p => notify('unlink', p))
     .on('addDir', p => notify('addDir', p))
     .on('unlinkDir', p => notify('unlinkDir', p));
-  console.log('Watcher started for', dir);
+  info('Watcher started for', dir);
 }
 
 async function setWatchPath(newPath) {
@@ -246,20 +260,75 @@ app.post('/find-watch-path', async (req, res) => {
   }
 });
 
+// Try to auto-locate workspaceStorage under common locations and set it as the watch path
+app.post('/auto-set-watch-path', async (req, res) => {
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  const candidates = [];
+  if (home) {
+    candidates.push(path.join(home, 'Library', 'Application Support', 'Code', 'User', 'workspaceStorage'));
+    candidates.push(path.join(home, '.config', 'Code', 'User', 'workspaceStorage'));
+    candidates.push(path.join(process.env.APPDATA || '', 'Code', 'User', 'workspaceStorage'));
+  }
+
+  try {
+    for (const base of candidates) {
+      if (!base) continue;
+      try {
+        const s = await fs.stat(base).catch(() => null);
+        if (s && s.isDirectory()) {
+          await setWatchPath(base);
+          return res.json({ ok: true, path: base });
+        }
+      } catch (e) {
+        // ignore
+      }
+    }
+    return res.status(404).json({ error: 'workspaceStorage not found in common locations' });
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
+  }
+});
+
+// Expose a small config endpoint so the web client can mirror server verbosity
+app.get('/watcher-config', (req, res) => {
+  try {
+    const showStatus = !!(process.env.WATCHER_SHOW_STATUS && process.env.WATCHER_SHOW_STATUS !== '0');
+    return res.json({ verbose: VERBOSE, showStatus });
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
+  }
+});
+
 (async () => {
-  await refreshFiles();
+  const explicitRoot = !!(process.env.WATCH_PATH || process.argv[2]);
 
   server = app.listen(PORT, () => {
-    console.log(`Watch server running on http://localhost:${PORT} serving folder: ${rootDir}`);
+    info(`Watch server running on http://localhost:${PORT} serving folder: ${rootDir}`);
   });
 
   wss = new WebSocketServer({ server });
 
   wss.on('connection', (ws) => {
-    console.log('Client connected to watcher');
+    info('Client connected to watcher');
     ws.send(JSON.stringify({ type: 'ready' }));
   });
 
-  // initialize
-  await startWatcher(rootDir);
+  // If the user explicitly provided a watch path (env or CLI arg), start immediately.
+  // Otherwise, defer the initial scan/watcher briefly to give a client a chance
+  // to call /auto-set-watch-path or /set-watch-path and avoid scanning the repo root.
+  if (explicitRoot) {
+    await refreshFiles();
+    await startWatcher(rootDir);
+  } else {
+    info('No explicit watch path provided; deferring initial scan for 1500ms to allow auto-detect');
+    // Wait briefly for the client to call auto-detect/set-watch-path
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    // If rootDir was updated by a set-watch-path call in the meantime, use it; otherwise proceed
+    try {
+      await refreshFiles();
+      await startWatcher(rootDir);
+    } catch (e) {
+      console.error('Error during deferred initialization', e);
+    }
+  }
 })();

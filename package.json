@@ -5,9 +5,14 @@
   "main": "index.js",
   "scripts": {
     "watch-server": "node tools/watch-server.js",
-    "watch-server:dev": "nodemon --watch tools/watch-server.js --exec \"node tools/watch-server.js .\"",
+    "watch-server:quiet": "node tools/watch-server.js",
+    "watch-server:dev": "WATCHER_VERBOSE=1 nodemon --watch tools/watch-server.js --exec \"node tools/watch-server.js .\"",
+    "watch-server:logs": "WATCHER_VERBOSE=1 node tools/watch-server.js",
+    "watch-server:status": "WATCHER_SHOW_STATUS=1 node tools/watch-server.js",
     "serve": "live-server --port=5500 --quiet",
-    "start": "concurrently \"npm:serve\" \"npm:watch-server:dev\""
+    "start": "concurrently \"npm:serve\" \"npm:watch-server:quiet\"",
+    "start:logs": "concurrently \"npm:serve\" \"npm:watch-server:logs\"",
+    "start:status": "concurrently \"npm:serve\" \"npm:watch-server:status\""
   },
   "dependencies": {
     "chokidar": "^3.5.3",

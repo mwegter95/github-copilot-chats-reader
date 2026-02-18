@@ -1,6 +1,8 @@
 class GitHubCopilotChatReader {
     constructor() {
         this.chats = [];
+        this.clientVerbose = false; // controlled by server watcher-config
+        this.clientShowStatus = false; // show status-level logs
         this.filteredChats = [];
         this.selectedChat = null;
         this.currentSearchTerm = '';
@@ -16,13 +18,74 @@ class GitHubCopilotChatReader {
         this.init();
     }
 
-    init() {
+    async init() {
+        // Mirror server verbosity to reduce console noise unless server asked for logs
+        try { await this.fetchWatcherConfig(); } catch (e) {}
         this.bindEvents();
         this.updateChatCount();
         // Auto-trigger folder selection on first visit
         this.showInitialMessage();
+        // Try auto-detecting workspaceStorage on init, then connect watcher
+        try {
+            await this.autoDetectWatcher();
+        } catch (e) {
+            // ignore
+        }
         // Attempt to connect to a local watcher server (optional)
         this.connectToWatcher();
+    }
+
+    async fetchWatcherConfig() {
+        try {
+            const res = await fetch('http://localhost:3001/watcher-config');
+            if (!res.ok) return;
+            const cfg = await res.json();
+            this.clientVerbose = !!cfg.verbose;
+            this.clientShowStatus = !!cfg.showStatus;
+        } catch (e) {
+            // ignore
+        }
+    }
+
+    logVerbose(...args) {
+        if (this.clientVerbose) console.debug(...args);
+    }
+
+    logStatus(...args) {
+        if (this.clientShowStatus) console.info(...args);
+    }
+
+    async autoDetectWatcher() {
+        // Retry with backoff so we catch the server while it's still deferring its initial scan.
+        const MAX_ATTEMPTS = 10;
+        const DELAY_MS = 300; // total ~3s max
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                this.logVerbose(`Auto-detect attempt ${attempt}/${MAX_ATTEMPTS}`);
+                const res = await fetch('http://localhost:3001/auto-set-watch-path', { method: 'POST' });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.ok && data.path) {
+                        const fileInfo = document.getElementById('fileInfo');
+                        if (fileInfo) fileInfo.textContent = `Watcher auto-set to ${data.path}`;
+                        // Trigger an immediate fetch of workspace files for quick UI update
+                        try { await this.fetchWorkspaceFiles(); } catch (e) { /* ignore */ }
+                        return true;
+                    } else {
+                        // Server responded but didn't find a workspaceStorage; stop retrying
+                        return false;
+                    }
+                }
+            } catch (e) {
+                // server not reachable yet; continue retrying
+            }
+
+            // Wait before next attempt
+            await new Promise(resolve => setTimeout(resolve, DELAY_MS));
+        }
+
+        console.warn('Auto-detect failed after multiple attempts');
+        return false;
     }
 
     bindEvents() {
@@ -138,15 +201,15 @@ class GitHubCopilotChatReader {
             // Convert FileList to Array
             const fileArray = Array.from(files);
             
-            console.log(`\n=== STARTING FILE PROCESSING ===`);
-            console.log(`Total files to process: ${fileArray.length}`);
+            this.logStatus(`\n=== STARTING FILE PROCESSING ===`);
+            this.logStatus(`Total files to process: ${fileArray.length}`);
             
             // Debug: Show some file paths to understand structure
-            console.log('Sample file paths:');
+            this.logStatus('Sample file paths:');
             fileArray.slice(0, 10).forEach(file => {
-                console.log(`  ${file.webkitRelativePath}`);
+                this.logStatus(`  ${file.webkitRelativePath}`);
             });
-            console.log('===============================\n');
+            this.logStatus('===============================\n');
             
             // Show file info
             fileInfo.style.display = 'block';
@@ -165,12 +228,12 @@ class GitHubCopilotChatReader {
                         const pathParts = file.webkitRelativePath.split('/');
                         const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
                         
-                        console.log(`\n=== WORKSPACE.JSON DEBUG for ${file.webkitRelativePath} ===`);
-                        console.log('Workspace hash from path:', workspaceHash);
-                        console.log('Full workspace data:', workspaceData);
-                        console.log('workspaceData.folder:', workspaceData.folder);
-                        console.log('workspaceData.workspace:', workspaceData.workspace);
-                        console.log('workspaceData keys:', Object.keys(workspaceData));
+                        this.logVerbose(`\n=== WORKSPACE.JSON DEBUG for ${file.webkitRelativePath} ===`);
+                        this.logVerbose('Workspace hash from path:', workspaceHash);
+                        this.logVerbose('Full workspace data:', workspaceData);
+                        this.logVerbose('workspaceData.folder:', workspaceData.folder);
+                        this.logVerbose('workspaceData.workspace:', workspaceData.workspace);
+                        this.logVerbose('workspaceData keys:', Object.keys(workspaceData));
                         
                         let folderName = null;
                         
@@ -189,7 +252,7 @@ class GitHubCopilotChatReader {
                             } else if (workspaceData.workspace) {
                                 // New method - extract from workspace file path
                                 const workspacePath = workspaceData.workspace;
-                                console.log('Extracting from workspace path:', workspacePath);
+                                this.logVerbose('Extracting from workspace path:', workspacePath);
                                 
                                 try {
                                     if (workspacePath.startsWith('file://')) {
@@ -199,38 +262,38 @@ class GitHubCopilotChatReader {
                                         const fileName = pathname.split('/').pop();
                                         // Remove .code-workspace extension to get project name
                                         folderName = fileName.replace(/\\.code-workspace$/, '');
-                                        console.log('Extracted from URL:', pathname, '->', fileName, '->', folderName);
+                                        this.logVerbose('Extracted from URL:', pathname, '->', fileName, '->', folderName);
                                     } else {
                                         // Handle regular path
                                         const fileName = workspacePath.split('/').pop() || workspacePath.split('\\\\').pop();
                                         folderName = fileName.replace(/\\.code-workspace$/, '');
                                     }
                                 } catch (error) {
-                                    console.log('Error parsing workspace path:', error);
+                                    this.logVerbose('Error parsing workspace path:', error);
                                     folderName = 'Unknown Project';
                                 }
                             }
                             
                             folderName = folderName || 'Unknown Project';
                             workspaceMap.set(workspaceHash, folderName);
-                            console.log(`Mapped workspace: ${workspaceHash} -> ${folderName}`);
+                            this.logVerbose(`Mapped workspace: ${workspaceHash} -> ${folderName}`);
                         } else {
-                            console.log(`Skipped workspace: missing hash`);
+                            this.logVerbose(`Skipped workspace: missing hash`);
                         }
-                        console.log('=================================\n');
+                        this.logVerbose('=================================\n');
                     } catch (error) {
-                        console.log(`Error parsing workspace.json ${file.webkitRelativePath}:`, error);
+                        this.logVerbose(`Error parsing workspace.json ${file.webkitRelativePath}:`, error);
                     }
                 }
             }
             
-            console.log(`\n=== WORKSPACE PROCESSING SUMMARY ===`);
-            console.log(`Found ${workspaceFilesFound} workspace.json files`);
-            console.log(`Successfully mapped ${workspaceMap.size} workspaces:`);
+            this.logVerbose(`\n=== WORKSPACE PROCESSING SUMMARY ===`);
+            this.logVerbose(`Found ${workspaceFilesFound} workspace.json files`);
+            this.logVerbose(`Successfully mapped ${workspaceMap.size} workspaces:`);
             workspaceMap.forEach((name, hash) => {
-                console.log(`  ${hash} -> ${name}`);
+                this.logVerbose(`  ${hash} -> ${name}`);
             });
-            console.log('====================================\n');
+            this.logVerbose('====================================\n');
             
             // Second pass: Look for titles in chatEditingSessions folders
             for (const file of fileArray) {
@@ -251,7 +314,7 @@ class GitHubCopilotChatReader {
                         
                         if (title && typeof title === 'string' && title.trim()) {
                             titleMap.set(sessionId, title.trim());
-                            console.log(`Found title for ${sessionId}: "${title}"`);
+                            this.logVerbose(`Found title for ${sessionId}: "${title}"`);
                         }
                     } catch (error) {
                         // Ignore parsing errors in editing sessions
@@ -271,21 +334,21 @@ class GitHubCopilotChatReader {
                         
                         // Debug: log the structure of the first few files
                         if (chatFiles < 5) {
-                            console.log(`\n=== DETAILED STRUCTURE for ${file.name} ===`);
-                            console.log('Full chatData object:', chatData);
-                            console.log('Top-level keys:', Object.keys(chatData));
-                            console.log('Title search results:');
-                            console.log('  chatData.title:', chatData.title);
-                            console.log('  chatData.name:', chatData.name);
-                            console.log('  chatData.subject:', chatData.subject);
-                            console.log('  chatData.sessionTitle:', chatData.sessionTitle);
-                            console.log('  chatData.chatTitle:', chatData.chatTitle);
-                            console.log('  chatData.metadata:', chatData.metadata);
+                            this.logVerbose(`\n=== DETAILED STRUCTURE for ${file.name} ===`);
+                            this.logVerbose('Full chatData object:', chatData);
+                            this.logVerbose('Top-level keys:', Object.keys(chatData));
+                            this.logVerbose('Title search results:');
+                            this.logVerbose('  chatData.title:', chatData.title);
+                            this.logVerbose('  chatData.name:', chatData.name);
+                            this.logVerbose('  chatData.subject:', chatData.subject);
+                            this.logVerbose('  chatData.sessionTitle:', chatData.sessionTitle);
+                            this.logVerbose('  chatData.chatTitle:', chatData.chatTitle);
+                            this.logVerbose('  chatData.metadata:', chatData.metadata);
                             if (chatData.requests && chatData.requests[0]) {
-                                console.log('First request full object:', chatData.requests[0]);
-                                console.log('First request keys:', Object.keys(chatData.requests[0]));
+                                this.logVerbose('First request full object:', chatData.requests[0]);
+                                this.logVerbose('First request keys:', Object.keys(chatData.requests[0]));
                             }
-                            console.log('=================================\n');
+                            this.logVerbose('=================================\n');
                         }
                         
                         if (chatData.requests && chatData.requests.length > 0) {
@@ -297,11 +360,11 @@ class GitHubCopilotChatReader {
                             const workspaceHash = pathParts.find(part => part.length === 32 && /^[a-f0-9]+$/.test(part));
                             const workspaceName = workspaceHash ? workspaceMap.get(workspaceHash) : null;
                             
-                            console.log(`\n=== CHAT PROCESSING ${file.name} ===`);
-                            console.log('Extracted workspace hash:', workspaceHash);
-                            console.log('Found workspace name:', workspaceName);
-                            console.log('Available workspace mappings:', Array.from(workspaceMap.entries()));
-                            console.log('=====================================\n');
+                            this.logVerbose(`\n=== CHAT PROCESSING ${file.name} ===`);
+                            this.logVerbose('Extracted workspace hash:', workspaceHash);
+                            this.logVerbose('Found workspace name:', workspaceName);
+                            this.logVerbose('Available workspace mappings:', Array.from(workspaceMap.entries()));
+                            this.logVerbose('=====================================\n');
                             
                             const chat = this.parseChatSession(chatData, file, storedTitle, workspaceName, workspaceHash);
                             if (chat) {
@@ -385,16 +448,16 @@ class GitHubCopilotChatReader {
                 return null;
             }
             
-            console.log(`\n--- PARSING CHAT FILE ${file.name} ---`);
-            console.log('First request structure:');
+            this.logVerbose(`\n--- PARSING CHAT FILE ${file.name} ---`);
+            this.logVerbose('First request structure:');
             if (chatData.requests[0]) {
-                console.log('  Keys:', Object.keys(chatData.requests[0]));
-                console.log('  message field:', chatData.requests[0].message);
-                console.log('  message type:', typeof chatData.requests[0].message);
+                this.logVerbose('  Keys:', Object.keys(chatData.requests[0]));
+                this.logVerbose('  message field:', chatData.requests[0].message);
+                this.logVerbose('  message type:', typeof chatData.requests[0].message);
                 if (chatData.requests[0].message) {
-                    console.log('  message keys:', Object.keys(chatData.requests[0].message));
-                    console.log('  message.role:', chatData.requests[0].message.role);
-                    console.log('  message.content:', chatData.requests[0].message.content);
+                    this.logVerbose('  message keys:', Object.keys(chatData.requests[0].message));
+                    this.logVerbose('  message.role:', chatData.requests[0].message.role);
+                    this.logVerbose('  message.content:', chatData.requests[0].message.content);
                 }
             }
             
@@ -450,12 +513,12 @@ class GitHubCopilotChatReader {
             
             if (storedTitle) {
                 title = storedTitle;
-                console.log(`Using stored title: "${title}"`);
+                this.logVerbose(`Using stored title: "${title}"`);
             }
             // Check for customTitle field (seen in the logs!)
             else if (chatData.customTitle && typeof chatData.customTitle === 'string' && chatData.customTitle.trim()) {
                 title = chatData.customTitle.trim();
-                console.log(`Using customTitle: "${title}"`);
+                this.logVerbose(`Using customTitle: "${title}"`);
             }
             // Then try to find stored title in common GitHub Copilot title fields
             else if (chatData.title && typeof chatData.title === 'string' && chatData.title.trim()) {
@@ -474,10 +537,10 @@ class GitHubCopilotChatReader {
                 title = chatData.metadata.name.trim();
             } else {
                 // If no stored title found, fall back to deriving from first user message
-                console.log('No stored title found, searching through requests...');
+                this.logVerbose('No stored title found, searching through requests...');
                 for (const request of chatData.requests) {
                     let userContent = null;
-                    console.log('Checking request:', {
+                    this.logVerbose('Checking request:', {
                         message: request.message,
                         messageRole: request.message?.role,
                         hasContent: !!request.message?.content
@@ -486,17 +549,17 @@ class GitHubCopilotChatReader {
                     // Check GitHub Copilot message structure: {text: "...", parts: [...]}
                     if (request.message && request.message.text) {
                         userContent = extractContent(request.message.text);
-                        console.log('Found user message from text field:', userContent?.substring(0, 100));
+                        this.logVerbose('Found user message from text field:', userContent?.substring(0, 100));
                         if (userContent) {
                             firstUserMessage = userContent;
-                            console.log('Using user message for title:', userContent.substring(0, 50));
+                            this.logVerbose('Using user message for title:', userContent.substring(0, 50));
                             break;
                         }
                     }
                     // Check traditional structure
                     else if (request.message && request.message.role === 'user') {
                         userContent = extractContent(request.message.content);
-                        console.log('Found user message content:', userContent?.substring(0, 100));
+                        this.logVerbose('Found user message content:', userContent?.substring(0, 100));
                     } else if (request.role === 'user') {
                         userContent = extractContent(request.content) || extractContent(request);
                     } else if (request.prompt) {
@@ -507,7 +570,7 @@ class GitHubCopilotChatReader {
                     
                     if (userContent) {
                         firstUserMessage = userContent;
-                        console.log('Using user message for title:', userContent.substring(0, 50));
+                        this.logVerbose('Using user message for title:', userContent.substring(0, 50));
                         break;
                     }
                 }
@@ -519,7 +582,7 @@ class GitHubCopilotChatReader {
                         title += '...';
                     }
                 } else {
-                    console.log('NO USER MESSAGE FOUND - staying with Untitled Chat');
+                    this.logVerbose('NO USER MESSAGE FOUND - staying with Untitled Chat');
                 }
             }
             
@@ -691,12 +754,12 @@ class GitHubCopilotChatReader {
                 }
             }
             
-            console.log(`Final title for ${file.name}: "${title}"`);
-            console.log(`Parsed chat "${title}" with ${messages.length} messages from file ${file.name}`);
+            this.logVerbose(`Final title for ${file.name}: "${title}"`);
+            this.logVerbose(`Parsed chat "${title}" with ${messages.length} messages from file ${file.name}`);
             if (messages.length > 0) {
-                console.log('First message preview:', messages[0].content.substring(0, 50) + '...');
+                this.logVerbose('First message preview:', messages[0].content.substring(0, 50) + '...');
             }
-            console.log('--- END PARSING ---\n');
+            this.logVerbose('--- END PARSING ---\n');
             
             return {
                 id: file.name.replace('.json', ''),
@@ -1100,7 +1163,7 @@ class GitHubCopilotChatReader {
         // Collect all highlighted elements after highlighting
         this.searchResults = Array.from(chatContent.querySelectorAll('.search-highlight'));
 
-        console.log(`Found ${this.searchResults.length} search results for pattern: ${regex}`);
+        this.logVerbose(`Found ${this.searchResults.length} search results for pattern: ${regex}`);
     }
 
     openInChatSearch() {
@@ -1266,7 +1329,7 @@ class GitHubCopilotChatReader {
                     inline: 'nearest'
                 });
                 
-                console.log(`Scrolled to result ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
+                this.logVerbose(`Scrolled to result ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
             }
         }
     }
@@ -1290,7 +1353,7 @@ class GitHubCopilotChatReader {
         if (this.searchResults.length === 0) return;
         
         this.currentSearchIndex = (this.currentSearchIndex + 1) % this.searchResults.length;
-        console.log(`Going to next result: ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
+        this.logVerbose(`Going to next result: ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
         this.updateCurrentHighlight();
         this.updateChatSearchCounter();
         this.updateSearchCounter(); // Update overlay counter if visible
@@ -1302,7 +1365,7 @@ class GitHubCopilotChatReader {
         this.currentSearchIndex = this.currentSearchIndex <= 0 
             ? this.searchResults.length - 1 
             : this.currentSearchIndex - 1;
-        console.log(`Going to previous result: ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
+        this.logVerbose(`Going to previous result: ${this.currentSearchIndex + 1} of ${this.searchResults.length}`);
         this.updateCurrentHighlight();
         this.updateChatSearchCounter();
         this.updateSearchCounter(); // Update overlay counter if visible
@@ -1315,7 +1378,7 @@ class GitHubCopilotChatReader {
             try {
                 this.watcherWS = new WebSocket(url);
                 this.watcherWS.addEventListener('open', () => {
-                    console.log('Connected to local watcher at', url);
+                    this.logVerbose('Connected to local watcher at', url);
                     this.watcherReconnectAttempts = 0;
                     // request initial file list
                     this.fetchWorkspaceFiles();
@@ -1323,8 +1386,8 @@ class GitHubCopilotChatReader {
 
                 this.watcherWS.addEventListener('message', (evt) => {
                     try {
-                        const msg = JSON.parse(evt.data);
-                        console.log('Watcher message:', msg.type, msg.paths ? `(paths: ${msg.paths.length})` : '');
+                            const msg = JSON.parse(evt.data);
+                            this.logVerbose('Watcher message:', msg.type, msg.paths ? `(paths: ${msg.paths.length})` : '');
                         if (msg.type === 'changed' || msg.type === 'ready') {
                             // If the server reports a single changed path, fetch it immediately for low latency.
                             if (msg.paths && Array.isArray(msg.paths) && msg.paths.length === 1) {
@@ -1383,7 +1446,7 @@ class GitHubCopilotChatReader {
             const res = await fetch(url);
             if (!res.ok) throw new Error('Failed to fetch workspace files');
             const files = await res.json();
-            console.log(`Fetched ${files.length} file(s) from watcher server for ${paths ? paths.length : 'all'} path(s)`);
+            this.logStatus(`Fetched ${files.length} file(s) from watcher server for ${paths ? paths.length : 'all'} path(s)`);
             await this.handleServerFiles(files);
         } catch (e) {
             console.warn('Could not fetch workspace files from watcher server:', e.message);
@@ -1573,22 +1636,20 @@ class GitHubCopilotChatReader {
 
 // Initialize the application
 const chatReader = new GitHubCopilotChatReader();
-
-// Add instruction for real implementation
-console.log(`
-GitHub Copilot Chat Reader - Demo Mode
+// Add instruction for real implementation (verbose only)
+chatReader.logVerbose(`GitHub Copilot Chat Reader - Demo Mode
 
 This is currently running in demo mode with mock data.
 
 To implement the real functionality, you would need to:
 
 1. Use Electron or a similar framework to access the file system
-2. Scan the VS Code workspace storage directory: 
-   ~/Library/Application Support/Code/User/workspaceStorage/
+2. Scan the VS Code workspace storage directory:
+    ~/Library/Application Support/Code/User/workspaceStorage/
 3. Look for folders containing 'chatSessions' subdirectories
 4. Parse the JSON files in those directories
 5. Extract workspace information from workspace.json files
 
-The basic structure is ready - you just need to replace the 
+The basic structure is ready - you just need to replace the
 scanWorkspaceStorage() method with actual file system access.
 `);

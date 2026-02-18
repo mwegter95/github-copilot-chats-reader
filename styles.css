@@ -30,11 +30,22 @@ header h1 {
     margin-bottom: 0.5rem;
 }
 
+/* Make header span full width and place blurb at far right */
+header {
+    width: 100%;
+    justify-content: space-between;
+}
+
 /* App title + logo */
 .app-title {
     display: flex;
     align-items: center;
     gap: 0.75rem;
+}
+
+header {
+    display: flex;
+    align-items: center;
 }
 
 .app-logo {
@@ -154,6 +165,12 @@ header p {
 .mode-btn.inactive {
         background-color: #3c3c3c; /* Greyed-out background */
         color: #999999; /* Greyed-out text */
+.title-blurb {
+    margin-left: auto;
+    font-size: 0.9rem;
+    color: #9aa0a6;
+    padding-left: 12px;
+}
     }
 
 .workspace-path {
