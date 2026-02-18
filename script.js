@@ -1326,6 +1326,14 @@ class GitHubCopilotChatReader {
                         const msg = JSON.parse(evt.data);
                         console.log('Watcher message:', msg.type, msg.paths ? `(paths: ${msg.paths.length})` : '');
                         if (msg.type === 'changed' || msg.type === 'ready') {
+                            // If the server reports a single changed path, fetch it immediately for low latency.
+                            if (msg.paths && Array.isArray(msg.paths) && msg.paths.length === 1) {
+                                try {
+                                    this.fetchWorkspaceFiles(msg.paths);
+                                } catch (e) { console.warn('Immediate fetch failed', e); }
+                                return;
+                            }
+
                             // debounce fetches to coalesce rapid events
                             if (this.watcherDebounceTimer) clearTimeout(this.watcherDebounceTimer);
                             this.watcherDebounceTimer = setTimeout(() => {
@@ -1336,7 +1344,7 @@ class GitHubCopilotChatReader {
                                     this.fetchWorkspaceFiles();
                                 }
                                 this.watcherDebounceTimer = null;
-                            }, 250);
+                            }, 100);
                         }
                     } catch (e) {
                         console.error('Error parsing watcher message', e);
@@ -1489,9 +1497,21 @@ class GitHubCopilotChatReader {
                                 if (existing) {
                                     // If message count increased, append only the new messages
                                     if ((newChat.messages?.length || 0) > (existing.messages?.length || 0)) {
-                                        const prevLen = existing.messages.length;
-                                        const toAppend = newChat.messages.slice(prevLen);
-                                        existing.messages = existing.messages.concat(toAppend);
+                                                const prevLen = existing.messages.length;
+                                                const toAppend = newChat.messages.slice(prevLen);
+                                                // Append only messages that are not duplicates of the previous message(s)
+                                                for (const m of toAppend) {
+                                                    const last = existing.messages[existing.messages.length - 1];
+                                                    const lastContent = last ? String(last.content).trim() : null;
+                                                    const newContent = m ? String(m.content).trim() : null;
+                                                    const lastType = last ? last.type : null;
+                                                    const newType = m ? m.type : null;
+                                                    if (!last || lastType !== newType || lastContent !== newContent) {
+                                                        existing.messages.push(m);
+                                                    } else {
+                                                        // skip duplicate message
+                                                    }
+                                                }
                                         existing.timestamp = newChat.timestamp || existing.timestamp;
                                         existing.title = newChat.title || existing.title;
                                         existing.workspace = newChat.workspace || existing.workspace;

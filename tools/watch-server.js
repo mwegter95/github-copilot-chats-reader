@@ -93,7 +93,7 @@ let wss = null;
 // Coalesce FS events to avoid flooding clients
 let pendingChanges = new Set();
 let pendingTimer = null;
-const BROADCAST_DEBOUNCE_MS = 300;
+const BROADCAST_DEBOUNCE_MS = 100;
 
 function broadcast(msg) {
   const data = JSON.stringify(msg);
