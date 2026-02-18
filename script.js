@@ -1324,12 +1324,17 @@ class GitHubCopilotChatReader {
                 this.watcherWS.addEventListener('message', (evt) => {
                     try {
                         const msg = JSON.parse(evt.data);
-                        console.log('Watcher message:', msg.type);
+                        console.log('Watcher message:', msg.type, msg.paths ? `(paths: ${msg.paths.length})` : '');
                         if (msg.type === 'changed' || msg.type === 'ready') {
                             // debounce fetches to coalesce rapid events
                             if (this.watcherDebounceTimer) clearTimeout(this.watcherDebounceTimer);
                             this.watcherDebounceTimer = setTimeout(() => {
-                                this.fetchWorkspaceFiles();
+                                if (msg.paths && Array.isArray(msg.paths) && msg.paths.length > 0) {
+                                    // Fetch only the changed files
+                                    this.fetchWorkspaceFiles(msg.paths);
+                                } else {
+                                    this.fetchWorkspaceFiles();
+                                }
                                 this.watcherDebounceTimer = null;
                             }, 250);
                         }
@@ -1359,12 +1364,18 @@ class GitHubCopilotChatReader {
         tryConnect();
     }
 
-    async fetchWorkspaceFiles() {
+    async fetchWorkspaceFiles(paths) {
         try {
-            const res = await fetch('http://localhost:3001/workspace-files');
+            let url = 'http://localhost:3001/workspace-files';
+            if (paths && Array.isArray(paths) && paths.length > 0) {
+                // Encode paths as JSON to support commas in names
+                const encoded = encodeURIComponent(JSON.stringify(paths));
+                url += `?paths=${encoded}`;
+            }
+            const res = await fetch(url);
             if (!res.ok) throw new Error('Failed to fetch workspace files');
             const files = await res.json();
-            console.log(`Fetched ${files.length} files from watcher server`);
+            console.log(`Fetched ${files.length} file(s) from watcher server for ${paths ? paths.length : 'all'} path(s)`);
             await this.handleServerFiles(files);
         } catch (e) {
             console.warn('Could not fetch workspace files from watcher server:', e.message);

@@ -90,6 +90,10 @@ function removeFile(full) {
 let watcher = null;
 let server = null;
 let wss = null;
+// Coalesce FS events to avoid flooding clients
+let pendingChanges = new Set();
+let pendingTimer = null;
+const BROADCAST_DEBOUNCE_MS = 300;
 
 function broadcast(msg) {
   const data = JSON.stringify(msg);
@@ -112,11 +116,23 @@ async function startWatcher(dir) {
       } else if (event === 'unlink') {
         removeFile(p);
       }
-      // For directory events we won't rescan the entire tree; rely on add/unlink for files
+
+      // Only consider changes under chatSessions or chatEditingSessions as relevant
+      const rel = relFromFull(p);
+      if (rel.includes('/chatSessions/') || rel.includes('/chatEditingSessions/')) {
+        pendingChanges.add(rel);
+
+        if (pendingTimer) clearTimeout(pendingTimer);
+        pendingTimer = setTimeout(() => {
+          const paths = Array.from(pendingChanges);
+          pendingChanges.clear();
+          pendingTimer = null;
+          broadcast({ type: 'changed', paths });
+        }, BROADCAST_DEBOUNCE_MS);
+      }
     } catch (e) {
       console.error('Error handling FS event', e);
     }
-    broadcast({ type: 'changed' });
   };
   watcher
     .on('add', p => notify('add', p))
@@ -136,6 +152,25 @@ async function setWatchPath(newPath) {
 
 app.get('/workspace-files', async (req, res) => {
   try {
+    // Support optional `paths` query to return only changed files
+    // `paths` can be a JSON-encoded array or a comma-separated list
+    const raw = req.query.paths;
+    if (raw) {
+      let paths = [];
+      try {
+        // Try JSON first
+        paths = JSON.parse(raw);
+      } catch (e) {
+        // Fallback to comma-separated
+        paths = String(raw).split(',').map(s => s.trim()).filter(Boolean);
+      }
+
+      // Normalize paths (they are relative paths as used in filesMap keys)
+      const normalized = paths.map(p => p.split(path.sep).join('/'));
+      const list = normalized.map(p => filesMap.get(p)).filter(Boolean);
+      return res.json(list);
+    }
+
     const list = Array.from(filesMap.values());
     res.json(list);
   } catch (e) {
