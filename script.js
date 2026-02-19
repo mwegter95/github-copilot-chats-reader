@@ -8,6 +8,11 @@ class GitHubCopilotChatReader {
         this._processDebounceMs = 5000;
         this._lastProcessAt = 0;
         this._lastFetchRequestedAt = 0;
+        // Rate-limit full (path-less) fetches to avoid repeated heavy scans
+        this._fullFetchWindowStart = 0;
+        this._fullFetchCount = 0;
+        this._fullFetchWindowMs = 10000; // window for counting full fetches
+        this._maxFullFetchesPerWindow = 3; // allow up to 3 full fetches per window
         this.filteredChats = [];
         this.selectedChat = null;
         this.currentSearchTerm = '';
@@ -1731,6 +1736,27 @@ class GitHubCopilotChatReader {
             // mark that we've requested a fetch to help other callers avoid overlapping heavy requests
             try { this._lastFetchRequestedAt = nowReq; } catch (e) {}
 
+            // If this is a full fetch (no paths provided), enforce simple rate-limiting
+            const isFullFetch = !paths || !Array.isArray(paths) || paths.length === 0;
+            if (isFullFetch) {
+                try {
+                    const wStart = this._fullFetchWindowStart || 0;
+                    if (nowReq - wStart > this._fullFetchWindowMs) {
+                        // reset window
+                        this._fullFetchWindowStart = nowReq;
+                        this._fullFetchCount = 0;
+                    }
+                    if ((this._fullFetchCount || 0) >= this._maxFullFetchesPerWindow) {
+                        try { this.appendWatcherLog({ level: 'debug', text: `Rate-limiting full fetch (${source}) — suppressed` }); } catch (e) {}
+                        console.debug('Suppressed full fetch due to rate limit', source);
+                        return;
+                    }
+                    this._fullFetchCount = (this._fullFetchCount || 0) + 1;
+                } catch (e) {
+                    // ignore rate-limit errors
+                }
+            }
+
             let url = 'http://localhost:3001/workspace-files';
             if (paths && Array.isArray(paths) && paths.length > 0) {
                 // Encode paths as JSON to support commas in names
@@ -1948,8 +1974,8 @@ class GitHubCopilotChatReader {
                                             const desired = Math.min(selectedPrevScroll, Math.max(0, newHeight - clientH));
                                             chatContentEl.scrollTop = desired;
                                         }
-                                        // message append does not change the list ordering/contents
-                                        // no need to mark listChanged
+                                        // message append may change recency/order or preview — mark listChanged
+                                        listChanged = true;
                                     } else {
                                         // No message change, but maybe title/workspace changed
                                         let changed = false;
@@ -1973,7 +1999,8 @@ class GitHubCopilotChatReader {
 
                 if (processedFiles % 20 === 0) {
                     try { if (fileInfo) fileInfo.textContent = `Processed ${processedFiles}/${filesArray.length} files, found ${chatFiles} chats...`; } catch (e) {}
-                    await new Promise(resolve => setTimeout(resolve, 1));
+                    // Yield to the event loop more generously to keep UI responsive during heavy updates
+                    await new Promise(resolve => setTimeout(resolve, 8));
                 }
             }
 
@@ -2009,6 +2036,11 @@ class GitHubCopilotChatReader {
             try { if (fileInfo) fileInfo.textContent = '❌ Error processing files from watcher'; } catch (e) {}
         } finally {
             try { if (loadButton) { loadButton.disabled = false; loadButton.textContent = 'Select Workspace Storage Folder'; } } catch (e) {}
+            // Ensure the chat list isn't left showing the "Processing..." placeholder
+            try {
+                try { this.appendWatcherLog({ level: 'debug', text: 'handleServerFiles finalizing - forcing list render' }); } catch (e) {}
+                this.filterChats(this.currentSearchTerm || '');
+            } catch (e) {}
             // Mark the todo item completed
             try { window.__todoCompleted = true; } catch (e) {}
         }
