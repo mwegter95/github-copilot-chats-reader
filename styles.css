@@ -56,6 +56,80 @@ header {
     display: block;
 }
 
+.header-controls {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.prefs-toggle {
+    font-size: 20px;
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    background-color: #323336;
+    color: #ffffff;
+    border: 1px solid #444;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+
+.prefs-toggle:hover {
+    background-color: #3c3c40;
+}
+
+/* Preferences modal styles */
+.modal {
+    position: fixed;
+    right: 20px;
+    top: 80px;
+    width: 420px;
+    max-width: calc(100% - 40px);
+    z-index: 9999;
+}
+
+.modal-content {
+    background: linear-gradient(180deg,#232326,#1c1c1c);
+    border: 1px solid #333;
+    padding: 1rem;
+    border-radius: 10px;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+    color: #ddd;
+}
+
+.modal-content h3 { margin-bottom: 0.5rem; }
+.pref-row { margin-bottom: 0.75rem; }
+
+.modal-content input[type="text"] {
+    padding: 0.5rem;
+    border-radius: 6px;
+    border: 1px solid #444;
+    background: #151515;
+    color: #eee;
+}
+
+.modal-content button {
+    background: linear-gradient(180deg,#0e639c,#0b5d92);
+    color: white;
+    border: none;
+    padding: 0.45rem 0.7rem;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: transform .06s ease, box-shadow .06s ease;
+}
+.modal-content button:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0,0,0,0.5); }
+.modal-content button.secondary { background: #3c3c3c; color: #ddd; }
+
+.watcher-log-entry { padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.02); font-size:12px; }
+
+/* Small responsive tweak */
+@media (max-width: 640px) {
+    .modal { left: 10px; right: 10px; top: 64px; width: auto; }
+}
+
 /* Title text (stacked to the right of the logo) */
 .title-text {
     display: flex;
@@ -163,15 +237,15 @@ header p {
 }
 
 .mode-btn.inactive {
-        background-color: #3c3c3c; /* Greyed-out background */
-        color: #999999; /* Greyed-out text */
-.title-blurb {
-    margin-left: auto;
-    font-size: 0.9rem;
-    color: #9aa0a6;
-    padding-left: 12px;
+    background-color: #3c3c3c; /* Greyed-out background */
+    color: #999999; /* Greyed-out text */
 }
-    }
+
+.title-text .title-blurb {
+    margin-top: 6px;
+    font-size: 0.85rem;
+    color: #9aa0a6;
+}
 
 .workspace-path {
     text-align: center;

@@ -5,22 +5,56 @@ const path = require('path');
 const fs = require('fs').promises;
 const os = require('os');
 const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
 const cors = require('cors');
 
 const PORT = process.env.PORT || 3001;
-// Logging verbosity: set WATCHER_VERBOSE=1 to enable verbose logs
-const VERBOSE = !!(process.env.WATCHER_VERBOSE && process.env.WATCHER_VERBOSE !== '0');
+// Runtime watcher config (can be changed via POST /watcher-config)
+const DEFAULT_VERBOSE = !!(process.env.WATCHER_VERBOSE && process.env.WATCHER_VERBOSE !== '0');
+const DEFAULT_SHOW_STATUS = !!(process.env.WATCHER_SHOW_STATUS && process.env.WATCHER_SHOW_STATUS !== '0');
+
+let watcherConfig = {
+  verbose: DEFAULT_VERBOSE,
+  showStatus: DEFAULT_SHOW_STATUS
+};
+
+// In-memory log buffer and broadcasting of logs to websocket clients
+const LOG_BUFFER_SIZE = 500;
+const logBuffer = [];
+
+function pushLog(level, text) {
+  const entry = { ts: new Date().toISOString(), level, text };
+  logBuffer.push(entry);
+  if (logBuffer.length > LOG_BUFFER_SIZE) logBuffer.shift();
+  // Broadcast to websocket clients
+  try {
+    broadcast({ type: 'log', entry });
+  } catch (e) {
+    // ignore
+  }
+}
+
+// Wrap console methods so runtime errors and console logs are captured
+const _console_log = console.log.bind(console);
+const _console_info = console.info.bind(console);
+const _console_error = console.error.bind(console);
+const _console_debug = console.debug ? console.debug.bind(console) : _console_log;
+
+console.log = (...args) => { _console_log(...args); pushLog('info', args.map(String).join(' ')); };
+console.info = (...args) => { _console_info(...args); pushLog('info', args.map(String).join(' ')); };
+console.error = (...args) => { _console_error(...args); pushLog('error', args.map(String).join(' ')); };
+console.debug = (...args) => { _console_debug(...args); pushLog('debug', args.map(String).join(' ')); };
 
 function log(...args) {
-  if (VERBOSE) console.log(...args);
+  if (watcherConfig.verbose) console.log(...args);
 }
 
 function info(...args) {
-  console.info(...args);
+  if (watcherConfig.showStatus) console.info(...args);
 }
 
 function debug(...args) {
-  if (VERBOSE) console.debug(...args);
+  if (watcherConfig.verbose) console.debug(...args);
 }
 // Allow the watched folder to be provided via env var, CLI arg, or fallback to cwd
 let rootDir = process.env.WATCH_PATH || process.argv[2] || process.cwd();
@@ -31,6 +65,8 @@ app.use(cors());
 
 // Keep a map of JSON files (relative path -> file obj) to allow incremental updates
 let filesMap = new Map();
+// Map of relative path -> last seen content hash to avoid rebroadcasting unchanged files
+let lastHashes = new Map();
 
 async function scanDir(dir) {
   // Only collect .json files to limit memory use
@@ -64,6 +100,17 @@ async function refreshFiles() {
     const list = await scanDir(rootDir);
     filesMap = new Map(list.map(f => [f.webkitRelativePath, f]));
     info(`Scanned ${list.length} JSON files under ${rootDir}`);
+    try {
+      // initialize lastHashes from current content
+      for (const f of list) {
+        try {
+          const h = crypto.createHash('sha1').update(String(f.content || '')).digest('hex');
+          lastHashes.set(f.webkitRelativePath, h);
+        } catch (e) {
+          // ignore hashing errors
+        }
+      }
+    } catch (e) {}
   } catch (e) {
     console.error('Error scanning files:', e);
   }
@@ -83,8 +130,23 @@ async function addOrUpdateFile(full) {
     if (content === null) return;
     const rel = relFromFull(full);
     if (rel.startsWith('..')) return; // outside root
+    // Compute hash and skip update if content unchanged since last seen
+    try {
+      const h = crypto.createHash('sha1').update(String(content)).digest('hex');
+      const prev = lastHashes.get(rel);
+      if (prev && prev === h) {
+        // content unchanged - no update
+        try { console.info('Unchanged file, skipping update:', rel); } catch (e) {}
+        return false;
+      }
+      lastHashes.set(rel, h);
+    } catch (e) {
+      // if hashing fails, fall back to updating
+    }
+
     const fileObj = { webkitRelativePath: rel, name: path.basename(full), content };
     filesMap.set(rel, fileObj);
+    return true;
   } catch (e) {
     // ignore
   }
@@ -125,24 +187,34 @@ async function startWatcher(dir) {
   const notify = async (event, p) => {
     log(`FS event: ${event} -> ${p}`);
     try {
+      const rel = relFromFull(p);
       if (event === 'add' || event === 'change') {
-        await addOrUpdateFile(p);
+        const changed = await addOrUpdateFile(p);
+        if (!rel.startsWith('..') && changed) {
+          pendingChanges.add(rel);
+        }
       } else if (event === 'unlink') {
         removeFile(p);
+        if (!rel.startsWith('..')) pendingChanges.add(rel);
       }
 
       // Only consider changes under chatSessions or chatEditingSessions as relevant
-      const rel = relFromFull(p);
+      // Only consider changes under chatSessions or chatEditingSessions as relevant
       if (rel.includes('/chatSessions/') || rel.includes('/chatEditingSessions/')) {
-        pendingChanges.add(rel);
-
-        if (pendingTimer) clearTimeout(pendingTimer);
-        pendingTimer = setTimeout(() => {
-          const paths = Array.from(pendingChanges);
-          pendingChanges.clear();
-          pendingTimer = null;
-          broadcast({ type: 'changed', paths });
-        }, BROADCAST_DEBOUNCE_MS);
+        // Only schedule a broadcast if there are pending changes (avoid broadcasting empty arrays)
+        if (!pendingChanges || pendingChanges.size === 0) {
+          try { console.debug('No pendingChanges to broadcast for', rel); } catch (e) {}
+        } else {
+          if (pendingTimer) clearTimeout(pendingTimer);
+          pendingTimer = setTimeout(() => {
+            const paths = Array.from(pendingChanges);
+            pendingChanges.clear();
+            pendingTimer = null;
+            // Log what we're about to broadcast for debugging
+            try { console.info('Broadcasting changed paths:', paths.length, paths.slice(0, 20)); } catch (e) {}
+            broadcast({ type: 'changed', paths });
+          }, BROADCAST_DEBOUNCE_MS);
+        }
       }
     } catch (e) {
       console.error('Error handling FS event', e);
@@ -169,6 +241,7 @@ app.get('/workspace-files', async (req, res) => {
     // Support optional `paths` query to return only changed files
     // `paths` can be a JSON-encoded array or a comma-separated list
     const raw = req.query.paths;
+    try { console.debug('/workspace-files called with paths=', raw ? String(raw).slice(0,200) : raw); } catch (e) {}
     if (raw) {
       let paths = [];
       try {
@@ -182,10 +255,12 @@ app.get('/workspace-files', async (req, res) => {
       // Normalize paths (they are relative paths as used in filesMap keys)
       const normalized = paths.map(p => p.split(path.sep).join('/'));
       const list = normalized.map(p => filesMap.get(p)).filter(Boolean);
+      try { console.debug('/workspace-files returning', list.length, 'items for paths'); } catch (e) {}
       return res.json(list);
     }
 
     const list = Array.from(filesMap.values());
+    try { console.debug('/workspace-files returning all files count=', list.length); } catch (e) {}
     res.json(list);
   } catch (e) {
     res.status(500).json({ error: String(e) });
@@ -292,10 +367,42 @@ app.post('/auto-set-watch-path', async (req, res) => {
 // Expose a small config endpoint so the web client can mirror server verbosity
 app.get('/watcher-config', (req, res) => {
   try {
-    const showStatus = !!(process.env.WATCHER_SHOW_STATUS && process.env.WATCHER_SHOW_STATUS !== '0');
-    return res.json({ verbose: VERBOSE, showStatus });
+    return res.json({ verbose: watcherConfig.verbose, showStatus: watcherConfig.showStatus });
   } catch (e) {
     return res.status(500).json({ error: String(e) });
+  }
+});
+
+// Allow runtime updates to watcher verbosity/status flags
+app.post('/watcher-config', (req, res) => {
+  try {
+    const body = req.body || {};
+    if (typeof body.verbose === 'boolean') watcherConfig.verbose = body.verbose;
+    if (typeof body.showStatus === 'boolean') watcherConfig.showStatus = body.showStatus;
+
+    info('Updated watcher-config', watcherConfig);
+    // Return current config
+    return res.json({ ok: true, config: watcherConfig });
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
+  }
+});
+
+// Expose current watch path
+app.get('/watch-path', (req, res) => {
+  try {
+    return res.json({ path: rootDir });
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
+  }
+});
+
+// Return recent watcher logs
+app.get('/watcher-logs', (req, res) => {
+  try {
+    res.json({ logs: logBuffer.slice(-LOG_BUFFER_SIZE) });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
   }
 });
 

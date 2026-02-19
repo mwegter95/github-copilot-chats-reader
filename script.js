@@ -3,6 +3,11 @@ class GitHubCopilotChatReader {
         this.chats = [];
         this.clientVerbose = false; // controlled by server watcher-config
         this.clientShowStatus = false; // show status-level logs
+        this.fileContentMap = new Map(); // track last-seen file contents to ignore no-op changes
+        this._recentlyProcessedPaths = new Map();
+        this._processDebounceMs = 5000;
+        this._lastProcessAt = 0;
+        this._lastFetchRequestedAt = 0;
         this.filteredChats = [];
         this.selectedChat = null;
         this.currentSearchTerm = '';
@@ -21,18 +26,53 @@ class GitHubCopilotChatReader {
     async init() {
         // Mirror server verbosity to reduce console noise unless server asked for logs
         try { await this.fetchWatcherConfig(); } catch (e) {}
+        // Load saved preferences (auto-detect setting, etc.)
+        try { this.loadPreferences(); } catch (e) {}
         this.bindEvents();
         this.updateChatCount();
         // Auto-trigger folder selection on first visit
         this.showInitialMessage();
         // Try auto-detecting workspaceStorage on init, then connect watcher
         try {
-            await this.autoDetectWatcher();
+            if (this.prefs?.autoDetect !== false) {
+                await this.autoDetectWatcher();
+            }
         } catch (e) {
             // ignore
         }
         // Attempt to connect to a local watcher server (optional)
         this.connectToWatcher();
+    }
+
+    loadPreferences() {
+        try {
+            const raw = localStorage.getItem('copilotChatReader.prefs');
+            this.prefs = raw ? JSON.parse(raw) : { autoDetect: true };
+            // ensure defaults
+            if (typeof this.prefs.autoDetect === 'undefined') this.prefs.autoDetect = true;
+            if (typeof this.prefs.showStatus === 'undefined') this.prefs.showStatus = false;
+            if (typeof this.prefs.verbose === 'undefined') this.prefs.verbose = false;
+            if (typeof this.prefs.prefsOpen === 'undefined') this.prefs.prefsOpen = false;
+            // reflect UI
+            const chk = document.getElementById('prefAutoDetect');
+            if (chk) chk.checked = !!this.prefs.autoDetect;
+            // mirror saved log prefs into checkboxes if present
+            const prefVerboseEl = document.getElementById('prefVerbose');
+            const prefShowStatusEl = document.getElementById('prefShowStatus');
+            if (prefVerboseEl) prefVerboseEl.checked = !!this.prefs.verbose;
+            if (prefShowStatusEl) prefShowStatusEl.checked = !!this.prefs.showStatus;
+            // restore prefs modal open state
+            const prefsModal = document.getElementById('prefsModal');
+            if (prefsModal) prefsModal.style.display = this.prefs.prefsOpen ? 'block' : 'none';
+        } catch (e) {
+            this.prefs = { autoDetect: true };
+        }
+    }
+
+    savePreferences() {
+        try {
+            localStorage.setItem('copilotChatReader.prefs', JSON.stringify(this.prefs || {}));
+        } catch (e) {}
     }
 
     async fetchWatcherConfig() {
@@ -42,8 +82,34 @@ class GitHubCopilotChatReader {
             const cfg = await res.json();
             this.clientVerbose = !!cfg.verbose;
             this.clientShowStatus = !!cfg.showStatus;
+            // Mirror into saved preferences
+            this.prefs = this.prefs || {};
+            this.prefs.verbose = !!cfg.verbose;
+            this.prefs.showStatus = !!cfg.showStatus;
+            this.savePreferences();
         } catch (e) {
             // ignore
+        }
+    }
+
+    async setWatcherConfig(level) {
+        // level: 'quiet' | 'status' | 'verbose'
+        const body = { verbose: false, showStatus: false };
+        if (level === 'status') body.showStatus = true;
+        if (level === 'verbose') { body.showStatus = true; body.verbose = true; }
+
+        try {
+            const res = await fetch('http://localhost:3001/watcher-config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            if (!res.ok) throw new Error('Failed to set watcher-config');
+            const data = await res.json();
+            this.clientVerbose = !!data.config.verbose;
+            this.clientShowStatus = !!data.config.showStatus;
+        } catch (e) {
+            console.warn('Could not update watcher-config:', e.message);
         }
     }
 
@@ -53,6 +119,28 @@ class GitHubCopilotChatReader {
 
     logStatus(...args) {
         if (this.clientShowStatus) console.info(...args);
+    }
+
+    appendWatcherLog(entry) {
+        try {
+            const watcherLogsEl = document.getElementById('watcherLogs');
+            if (!watcherLogsEl || !entry) return;
+            // Respect current UI preferences for which levels to show
+            const level = (entry.level || 'info').toLowerCase();
+            const showVerbose = !!(this.prefs && this.prefs.verbose);
+            const showStatus = !!(this.prefs && this.prefs.showStatus);
+            if (level === 'debug' && !showVerbose) return;
+            if (level === 'info' && !showStatus && !showVerbose) return;
+            const line = document.createElement('div');
+            line.className = 'watcher-log-entry';
+            const up = entry.level ? String(entry.level).toUpperCase() : 'INFO';
+            line.textContent = `[${entry.ts || new Date().toISOString()}] ${up}: ${entry.text || ''}`;
+            watcherLogsEl.appendChild(line);
+            // auto-scroll to bottom
+            watcherLogsEl.scrollTop = watcherLogsEl.scrollHeight;
+        } catch (e) {
+            // ignore
+        }
     }
 
     async autoDetectWatcher() {
@@ -69,7 +157,7 @@ class GitHubCopilotChatReader {
                         const fileInfo = document.getElementById('fileInfo');
                         if (fileInfo) fileInfo.textContent = `Watcher auto-set to ${data.path}`;
                         // Trigger an immediate fetch of workspace files for quick UI update
-                        try { await this.fetchWorkspaceFiles(); } catch (e) { /* ignore */ }
+                        try { await this.fetchWorkspaceFiles(undefined, 'auto-detect'); } catch (e) { /* ignore */ }
                         return true;
                     } else {
                         // Server responded but didn't find a workspaceStorage; stop retrying
@@ -128,6 +216,132 @@ class GitHubCopilotChatReader {
         document.getElementById('chatSearchPrev').addEventListener('click', () => this.goToPreviousResult());
         document.getElementById('chatSearchNext').addEventListener('click', () => this.goToNextResult());
         document.getElementById('chatSearchClear').addEventListener('click', () => this.clearChatSearch());
+        // Preferences modal controls will handle log-level toggles
+        // Preferences modal
+        const prefsBtn = document.getElementById('prefsBtn');
+        const prefsModal = document.getElementById('prefsModal');
+        const prefAutoDetect = document.getElementById('prefAutoDetect');
+        const setWatchPathBtn = document.getElementById('setWatchPathBtn');
+        const chooseWatchPath = document.getElementById('chooseWatchPath');
+        const autoDetectNow = document.getElementById('autoDetectNow');
+
+        // prefs button toggles the modal; open -> fetch logs/config and populate path
+        if (prefsBtn && prefsModal) {
+            prefsBtn.addEventListener('click', async () => {
+                const wasOpen = prefsModal.style.display === 'block';
+                if (wasOpen) {
+                    prefsModal.style.display = 'none';
+                    this.prefs.prefsOpen = false;
+                    this.savePreferences();
+                    return;
+                }
+
+                // opening modal: populate current watch path and fetch logs/config
+                try {
+                    const res = await fetch('http://localhost:3001/watch-path');
+                    if (res.ok) {
+                        const data = await res.json();
+                        const inp = document.getElementById('prefWatchPath');
+                        if (inp && data.path) inp.value = data.path;
+                    }
+                } catch (e) {}
+
+                prefsModal.style.display = 'block';
+                this.prefs.prefsOpen = true;
+                this.savePreferences();
+
+                // fetch recent logs
+                try {
+                    const res2 = await fetch('http://localhost:3001/watcher-logs');
+                    if (res2.ok) {
+                        const data = await res2.json();
+                        const watcherLogsEl = document.getElementById('watcherLogs');
+                        if (watcherLogsEl && Array.isArray(data.logs)) {
+                            watcherLogsEl.innerHTML = '';
+                            data.logs.forEach(entry => this.appendWatcherLog(entry));
+                        }
+                    }
+                } catch (e) {}
+
+                // fetch server config and mirror into local UI
+                try {
+                    const res3 = await fetch('http://localhost:3001/watcher-config');
+                    if (res3.ok) {
+                        const cfg = await res3.json();
+                        const prefVerboseEl = document.getElementById('prefVerbose');
+                        const prefShowStatusEl = document.getElementById('prefShowStatus');
+                        if (prefVerboseEl) prefVerboseEl.checked = !!cfg.verbose;
+                        if (prefShowStatusEl) prefShowStatusEl.checked = !!cfg.showStatus;
+                        // mirror into internal state
+                        this.clientVerbose = !!cfg.verbose;
+                        this.clientShowStatus = !!cfg.showStatus;
+                        this.prefs.verbose = !!cfg.verbose;
+                        this.prefs.showStatus = !!cfg.showStatus;
+                        this.savePreferences();
+                    }
+                } catch (e) {}
+            });
+        }
+
+        if (prefAutoDetect) {
+            prefAutoDetect.addEventListener('change', (e) => {
+                this.prefs = this.prefs || {};
+                this.prefs.autoDetect = !!e.target.checked;
+                this.savePreferences();
+            });
+        }
+
+        if (setWatchPathBtn) {
+            setWatchPathBtn.addEventListener('click', async () => {
+                const inp = document.getElementById('prefWatchPath');
+                if (!inp) return;
+                const p = inp.value.trim();
+                if (!p) return alert('Enter a path');
+                try {
+                    const res = await fetch('http://localhost:3001/set-watch-path', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: p })
+                    });
+                    const data = await res.json();
+                    if (res.ok && data.ok) {
+                        alert('Watcher set to ' + data.path);
+                        // Clear last-seen file contents so subsequent scans are processed
+                        try { this.fileContentMap = new Map(); } catch (e) {}
+                    } else {
+                        alert('Failed to set watcher: ' + (data.error || JSON.stringify(data)));
+                    }
+                } catch (e) { alert('Error: ' + e.message); }
+            });
+        }
+
+        if (chooseWatchPath) {
+            chooseWatchPath.addEventListener('click', async () => {
+                if (window.electronAPI && window.electronAPI.showOpenDialog) {
+                    const res = await window.electronAPI.showOpenDialog({ properties: ['openDirectory'] });
+                    if (res && !res.canceled && res.filePaths && res.filePaths[0]) {
+                        const inp = document.getElementById('prefWatchPath');
+                        if (inp) inp.value = res.filePaths[0];
+                    }
+                } else {
+                    alert('Folder chooser only available in the Electron app');
+                }
+            });
+        }
+
+        if (autoDetectNow) {
+            autoDetectNow.addEventListener('click', async () => {
+                try {
+                    const res = await fetch('http://localhost:3001/auto-set-watch-path', { method: 'POST' });
+                    const data = await res.json();
+                    if (res.ok && data.ok) {
+                        alert('Auto-detect set watcher to ' + data.path);
+                        const inp = document.getElementById('prefWatchPath');
+                        if (inp) inp.value = data.path;
+                    } else {
+                        alert('Auto-detect failed: ' + (data.error || JSON.stringify(data)));
+                    }
+                } catch (e) { alert('Error: ' + e.message); }
+            });
+        }
         
         // Mode toggle buttons
         document.getElementById('textModeBtn').addEventListener('click', () => this.setSearchMode('text'));
@@ -137,20 +351,76 @@ class GitHubCopilotChatReader {
         document.getElementById('overlayTextModeBtn').addEventListener('click', () => this.setOverlaySearchMode('text'));
         document.getElementById('overlayRegexModeBtn').addEventListener('click', () => this.setOverlaySearchMode('regex'));
         
-        // In-chat search events (overlay)\n        document.getElementById('inChatSearchInput').addEventListener('input', (e) => this.performInChatSearch(e.target.value));
-        document.getElementById('inChatSearchInput').addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                if (e.shiftKey) {
-                    this.goToPreviousResult();
-                } else {
-                    this.goToNextResult();
+        // In-chat search events (overlay)
+        const inChatInput = document.getElementById('inChatSearchInput');
+        if (inChatInput) {
+            inChatInput.addEventListener('input', (e) => this.performInChatSearch(e.target.value));
+            inChatInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (e.shiftKey) {
+                        this.goToPreviousResult();
+                    } else {
+                        this.goToNextResult();
+                    }
                 }
-            }
-            if (e.key === 'Escape') {
-                this.closeInChatSearch();
-            }
-        });
+
+                if (e.key === 'Escape') {
+                    this.closeInChatSearch();
+                }
+            });
+        }
+
+        // Watcher logs UI and controls
+        const watcherLogsEl = document.getElementById('watcherLogs');
+        const prefVerboseEl = document.getElementById('prefVerbose');
+        const prefShowStatusEl = document.getElementById('prefShowStatus');
+        const clearLogsBtn = document.getElementById('clearLogsBtn');
+
+        async function postWatcherConfig(verbose, showStatus) {
+            try {
+                const r = await fetch('http://localhost:3001/watcher-config', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ verbose, showStatus })
+                });
+                if (!r.ok) return null;
+                return await r.json();
+            } catch (e) { return null; }
+        }
+
+        if (prefVerboseEl) {
+            prefVerboseEl.addEventListener('change', async (e) => {
+                const verbose = !!e.target.checked;
+                const showStatus = !!(prefShowStatusEl && prefShowStatusEl.checked);
+                const res = await postWatcherConfig(verbose, showStatus);
+                if (res && res.config) {
+                    this.clientVerbose = !!res.config.verbose;
+                    this.clientShowStatus = !!res.config.showStatus;
+                    this.prefs.verbose = !!res.config.verbose;
+                    this.prefs.showStatus = !!res.config.showStatus;
+                    this.savePreferences();
+                }
+            });
+        }
+
+        if (prefShowStatusEl) {
+            prefShowStatusEl.addEventListener('change', async (e) => {
+                const showStatus = !!e.target.checked;
+                const verbose = !!(prefVerboseEl && prefVerboseEl.checked);
+                const res = await postWatcherConfig(verbose, showStatus);
+                if (res && res.config) {
+                    this.clientVerbose = !!res.config.verbose;
+                    this.clientShowStatus = !!res.config.showStatus;
+                    this.prefs.verbose = !!res.config.verbose;
+                    this.prefs.showStatus = !!res.config.showStatus;
+                    this.savePreferences();
+                }
+            });
+        }
+
+        if (clearLogsBtn && watcherLogsEl) {
+            clearLogsBtn.addEventListener('click', () => { watcherLogsEl.innerHTML = ''; });
+        }
         document.getElementById('prevResult').addEventListener('click', () => this.goToPreviousResult());
         document.getElementById('nextResult').addEventListener('click', () => this.goToNextResult());
         document.getElementById('closeSearch').addEventListener('click', () => this.closeInChatSearch());
@@ -841,9 +1111,12 @@ class GitHubCopilotChatReader {
 
     renderChatList() {
         const chatList = document.getElementById('chatList');
-        
+        // preserve scroll position to avoid jarring jumps when only content updates
+        const prevScroll = chatList ? chatList.scrollTop : 0;
+
         if (this.filteredChats.length === 0) {
             chatList.innerHTML = '<div class="loading">No chats found matching your search.</div>';
+            if (chatList) chatList.scrollTop = prevScroll;
             return;
         }
 
@@ -866,6 +1139,9 @@ class GitHubCopilotChatReader {
                 </div>
             `;
         }).join('');
+
+        // restore previous scrollTop as close as possible
+        if (chatList) chatList.scrollTop = prevScroll;
     }
 
     selectChat(chatId) {
@@ -1377,37 +1653,45 @@ class GitHubCopilotChatReader {
         const tryConnect = () => {
             try {
                 this.watcherWS = new WebSocket(url);
-                this.watcherWS.addEventListener('open', () => {
+                    this.watcherWS.addEventListener('open', () => {
                     this.logVerbose('Connected to local watcher at', url);
                     this.watcherReconnectAttempts = 0;
                     // request initial file list
-                    this.fetchWorkspaceFiles();
+                    this.fetchWorkspaceFiles(undefined, 'ws-open');
                 });
 
                 this.watcherWS.addEventListener('message', (evt) => {
                     try {
                             const msg = JSON.parse(evt.data);
                             this.logVerbose('Watcher message:', msg.type, msg.paths ? `(paths: ${msg.paths.length})` : '');
+                        if (msg.type === 'log' && msg.entry) {
+                            // server-sent log entry
+                            this.appendWatcherLog(msg.entry);
+                            return;
+                        }
+
                         if (msg.type === 'changed' || msg.type === 'ready') {
                             // If the server reports a single changed path, fetch it immediately for low latency.
                             if (msg.paths && Array.isArray(msg.paths) && msg.paths.length === 1) {
                                 try {
-                                    this.fetchWorkspaceFiles(msg.paths);
+                                    this.fetchWorkspaceFiles(msg.paths, 'ws-immediate');
                                 } catch (e) { console.warn('Immediate fetch failed', e); }
                                 return;
                             }
 
-                            // debounce fetches to coalesce rapid events
-                            if (this.watcherDebounceTimer) clearTimeout(this.watcherDebounceTimer);
-                            this.watcherDebounceTimer = setTimeout(() => {
-                                if (msg.paths && Array.isArray(msg.paths) && msg.paths.length > 0) {
-                                    // Fetch only the changed files
-                                    this.fetchWorkspaceFiles(msg.paths);
-                                } else {
-                                    this.fetchWorkspaceFiles();
-                                }
-                                this.watcherDebounceTimer = null;
-                            }, 100);
+                                        // debounce fetches to coalesce rapid events
+                                        if (this.watcherDebounceTimer) clearTimeout(this.watcherDebounceTimer);
+                                        // capture message for the delayed callback to avoid closure/timing confusion
+                                        const capturedMsg = msg;
+                                        this.watcherDebounceTimer = setTimeout(() => {
+                                            if (capturedMsg.paths && Array.isArray(capturedMsg.paths) && capturedMsg.paths.length > 0) {
+                                                // Fetch only the changed files
+                                                this.fetchWorkspaceFiles(capturedMsg.paths, 'ws-debounced');
+                                            } else {
+                                                this.fetchWorkspaceFiles(undefined, 'ws-debounced-full');
+                                            }
+                                            this.watcherDebounceTimer = null;
+                                        }, 100);
                         }
                     } catch (e) {
                         console.error('Error parsing watcher message', e);
@@ -1435,36 +1719,111 @@ class GitHubCopilotChatReader {
         tryConnect();
     }
 
-    async fetchWorkspaceFiles(paths) {
+    async fetchWorkspaceFiles(paths, source = 'unknown') {
         try {
+            const nowReq = Date.now();
+            // If requesting a full scan but we recently requested any fetch, skip to avoid overlapping heavy calls
+            if ((!paths || !Array.isArray(paths) || paths.length === 0) && (nowReq - (this._lastFetchRequestedAt || 0) < this._processDebounceMs)) {
+                try { this.appendWatcherLog({ level: 'debug', text: `Skipping full fetch (${source}): recent fetch requested ${nowReq - (this._lastFetchRequestedAt||0)}ms ago` }); } catch (e) {}
+                console.debug('Skipping full fetch due to recent request', source);
+                return;
+            }
+            // mark that we've requested a fetch to help other callers avoid overlapping heavy requests
+            try { this._lastFetchRequestedAt = nowReq; } catch (e) {}
+
             let url = 'http://localhost:3001/workspace-files';
             if (paths && Array.isArray(paths) && paths.length > 0) {
                 // Encode paths as JSON to support commas in names
                 const encoded = encodeURIComponent(JSON.stringify(paths));
                 url += `?paths=${encoded}`;
             }
+            try { console.debug('Requesting workspace-files url:', url, 'source=', source); } catch (e) {}
+            try { this.appendWatcherLog({ level: 'debug', text: `Requesting workspace-files (${source}): ${paths ? paths.length + ' path(s)' : 'all'}` }); } catch (e) {}
             const res = await fetch(url);
             if (!res.ok) throw new Error('Failed to fetch workspace files');
             const files = await res.json();
-            this.logStatus(`Fetched ${files.length} file(s) from watcher server for ${paths ? paths.length : 'all'} path(s)`);
-            await this.handleServerFiles(files);
+            try { console.debug('workspace-files response count:', Array.isArray(files) ? files.length : '!=array', 'source=', source); } catch (e) {}
+            try { this.appendWatcherLog({ level: 'info', text: `Fetched ${Array.isArray(files) ? files.length : '?'} file(s) from watcher server for ${paths ? paths.length : 'all'} path(s) [source: ${source}]` }); } catch (e) {}
+            this.logStatus(`Fetched ${files.length} file(s) from watcher server for ${paths ? paths.length : 'all'} path(s) [source: ${source}]`);
+            await this.handleServerFiles(files, source);
         } catch (e) {
             console.warn('Could not fetch workspace files from watcher server:', e.message);
         }
     }
-
     // Process files supplied by the watcher server (array of {webkitRelativePath, name, content})
-    async handleServerFiles(filesArray) {
+    async handleServerFiles(filesArray, source = 'unknown') {
         const loadButton = document.getElementById('loadRealChatsBtn');
         const chatList = document.getElementById('chatList');
         const fileInfo = document.getElementById('fileInfo');
 
-        loadButton.disabled = true;
-        loadButton.textContent = 'Processing...';
-        chatList.innerHTML = '<div class="loading"><div class="spinner"></div>Processing workspace storage...</div>';
+        // Defensive UI updates: only touch DOM if elements exist to avoid throwing
+        try { if (loadButton) { loadButton.disabled = true; loadButton.textContent = 'Processing...'; } } catch (e) {}
+        try { if (chatList) chatList.innerHTML = '<div class="loading"><div class="spinner"></div>Processing workspace storage...</div>'; } catch (e) {}
 
         try {
+            const now = Date.now();
+            try { this.appendWatcherLog({ level: 'info', text: `handleServerFiles invoked — incoming files: ${Array.isArray(filesArray) ? filesArray.length : 0} [source: ${source}]` }); } catch (e) {}
+
+            // quick rate-limit: avoid processing too frequently, but allow small incremental or immediate fetches
+            if (now - this._lastProcessAt < this._processDebounceMs) {
+                const smallIncrement = Array.isArray(filesArray) && filesArray.length <= 5;
+                const immediateSource = String(source || '').includes('immediate') || String(source || '') === 'ws-immediate';
+                if (!smallIncrement && !immediateSource) {
+                    if (fileInfo) fileInfo.textContent = 'Skipping rapid reprocess';
+                    console.debug('Skipping reprocess: last run', now - this._lastProcessAt, 'ms ago [source]', source);
+                    try { if (loadButton) { loadButton.disabled = false; loadButton.textContent = 'Select Workspace Storage Folder'; } } catch (e) {}
+                    return;
+                }
+            }
+
+            // Reserve the processing slot immediately to prevent overlapping runs
+            try { this._lastProcessAt = now; } catch (e) {}
+
+            // If the change batch contains only editing-session state updates, skip (they are noisy)
+            const hasChatSessions = Array.isArray(filesArray) && filesArray.some(f => String(f.webkitRelativePath || '').includes('/chatSessions/'));
+            if (!hasChatSessions) {
+                if (fileInfo) fileInfo.textContent = 'No chatSessions changes — skipping';
+                console.debug('Skipping batch: no /chatSessions/ paths present');
+                try { this.appendWatcherLog({ level: 'info', text: 'Skipping batch: no /chatSessions/ paths present' }); } catch (e) {}
+                try { if (loadButton) { loadButton.disabled = false; loadButton.textContent = 'Select Workspace Storage Folder'; } } catch (e) {}
+                this._lastProcessAt = now;
+                return;
+            }
+
+            // Filter out files whose content hasn't changed since last seen to reduce noise
+            if (Array.isArray(filesArray) && filesArray.length > 0) {
+                const filtered = [];
+                for (const f of filesArray) {
+                    try {
+                        const key = f.webkitRelativePath;
+                        const prev = this.fileContentMap.get(key);
+                        const recentTs = this._recentlyProcessedPaths.get(key) || 0;
+                        // If we've processed this path recently and content hasn't changed, skip it
+                        if (prev === f.content && (now - recentTs) < this._processDebounceMs) {
+                            continue;
+                        }
+                        filtered.push(f);
+                        this.fileContentMap.set(key, f.content);
+                        // Mark this path as recently processed immediately so concurrent runs won't reprocess it
+                        try { this._recentlyProcessedPaths.set(key, now); } catch (e) {}
+                    } catch (e) {
+                        filtered.push(f);
+                    }
+                }
+                // replace filesArray with the filtered set for processing
+                filesArray = filtered;
+            }
+
+            // If nothing to process after filtering, skip work
+            if (!Array.isArray(filesArray) || filesArray.length === 0) {
+                try { if (fileInfo) fileInfo.textContent = 'No changes to process'; } catch (e) {}
+                try { this.appendWatcherLog({ level: 'info', text: 'No changes to process after filtering' }); } catch (e) {}
+                try { if (loadButton) { loadButton.disabled = false; loadButton.textContent = 'Select Workspace Storage Folder'; } } catch (e) {}
+                return;
+            }
+
             const titleMap = new Map();
+            let listChanged = false; // whether chat list needs re-render
             const workspaceMap = new Map();
             let processedFiles = 0;
             let chatFiles = 0;
@@ -1560,21 +1919,21 @@ class GitHubCopilotChatReader {
                                 if (existing) {
                                     // If message count increased, append only the new messages
                                     if ((newChat.messages?.length || 0) > (existing.messages?.length || 0)) {
-                                                const prevLen = existing.messages.length;
-                                                const toAppend = newChat.messages.slice(prevLen);
-                                                // Append only messages that are not duplicates of the previous message(s)
-                                                for (const m of toAppend) {
-                                                    const last = existing.messages[existing.messages.length - 1];
-                                                    const lastContent = last ? String(last.content).trim() : null;
-                                                    const newContent = m ? String(m.content).trim() : null;
-                                                    const lastType = last ? last.type : null;
-                                                    const newType = m ? m.type : null;
-                                                    if (!last || lastType !== newType || lastContent !== newContent) {
-                                                        existing.messages.push(m);
-                                                    } else {
-                                                        // skip duplicate message
-                                                    }
-                                                }
+                                        const prevLen = existing.messages.length;
+                                        const toAppend = newChat.messages.slice(prevLen);
+                                        // Append only messages that are not duplicates of the previous message(s)
+                                        for (const m of toAppend) {
+                                            const last = existing.messages[existing.messages.length - 1];
+                                            const lastContent = last ? String(last.content).trim() : null;
+                                            const newContent = m ? String(m.content).trim() : null;
+                                            const lastType = last ? last.type : null;
+                                            const newType = m ? m.type : null;
+                                            if (!last || lastType !== newType || lastContent !== newContent) {
+                                                existing.messages.push(m);
+                                            } else {
+                                                // skip duplicate message
+                                            }
+                                        }
                                         existing.timestamp = newChat.timestamp || existing.timestamp;
                                         existing.title = newChat.title || existing.title;
                                         existing.workspace = newChat.workspace || existing.workspace;
@@ -1589,19 +1948,21 @@ class GitHubCopilotChatReader {
                                             const desired = Math.min(selectedPrevScroll, Math.max(0, newHeight - clientH));
                                             chatContentEl.scrollTop = desired;
                                         }
+                                        // message append does not change the list ordering/contents
+                                        // no need to mark listChanged
                                     } else {
                                         // No message change, but maybe title/workspace changed
                                         let changed = false;
                                         if (existing.title !== newChat.title) { existing.title = newChat.title; changed = true; }
                                         if (existing.workspace !== newChat.workspace) { existing.workspace = newChat.workspace; changed = true; }
                                         if (changed) {
-                                            // update list rendering
-                                            this.renderChatList();
+                                            listChanged = true;
                                         }
                                     }
                                 } else {
                                     // New chat — add to list
                                     this.chats.push(newChat);
+                                    listChanged = true;
                                 }
                             }
                         }
@@ -1610,24 +1971,44 @@ class GitHubCopilotChatReader {
                     }
                 }
 
-                if (processedFiles % 50 === 0) {
-                    fileInfo.textContent = `Processed ${processedFiles}/${filesArray.length} files, found ${chatFiles} chats...`;
+                if (processedFiles % 20 === 0) {
+                    try { if (fileInfo) fileInfo.textContent = `Processed ${processedFiles}/${filesArray.length} files, found ${chatFiles} chats...`; } catch (e) {}
                     await new Promise(resolve => setTimeout(resolve, 1));
                 }
             }
 
-            // Sort chats and reapply filters without changing selection
+            // record last processed time
+            this._lastProcessAt = Date.now();
+
+            // mark recently processed paths so we don't reprocess identical updates too soon
+            try {
+                for (const f of filesArray) {
+                    try { this._recentlyProcessedPaths.set(f.webkitRelativePath, Date.now()); } catch (e) {}
+                }
+            } catch (e) {}
+
+            // Sort chats and reapply filters only if the list changed (preserve scroll otherwise)
+            // Preserve chat list scroll position across updates
+            const chatListEl = document.getElementById('chatList');
+            const prevChatListScroll = chatListEl ? chatListEl.scrollTop : 0;
+
             this.chats.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-            this.filterChats(this.currentSearchTerm || '');
-            this.updateChatCount();
-            fileInfo.textContent = `✅ Loaded ${chatFiles} chat sessions from watcher`;
+            if (listChanged) {
+                this.filterChats(this.currentSearchTerm || '');
+                // Restore previous scroll as close as possible
+                try { if (chatListEl) chatListEl.scrollTop = prevChatListScroll; } catch (e) {}
+            } else {
+                // nothing changed that affects the list - keep current rendering and just update counters
+                this.updateChatCount();
+                try { if (chatListEl) chatListEl.scrollTop = prevChatListScroll; } catch (e) {}
+            }
+            try { if (fileInfo) fileInfo.textContent = `✅ Loaded ${chatFiles} chat sessions from watcher`; } catch (e) {}
         } catch (error) {
             console.error('Error processing server files:', error);
-            chatList.innerHTML = '<div class="loading">Error processing files from watcher.</div>';
-            fileInfo.textContent = '❌ Error processing files from watcher';
+            try { if (chatList) chatList.innerHTML = '<div class="loading">Error processing files from watcher.</div>'; } catch (e) {}
+            try { if (fileInfo) fileInfo.textContent = '❌ Error processing files from watcher'; } catch (e) {}
         } finally {
-            loadButton.disabled = false;
-            loadButton.textContent = 'Select Workspace Storage Folder';
+            try { if (loadButton) { loadButton.disabled = false; loadButton.textContent = 'Select Workspace Storage Folder'; } } catch (e) {}
             // Mark the todo item completed
             try { window.__todoCompleted = true; } catch (e) {}
         }
@@ -1653,3 +2034,13 @@ To implement the real functionality, you would need to:
 The basic structure is ready - you just need to replace the
 scanWorkspaceStorage() method with actual file system access.
 `);
+
+// Defensive bindings: ensure essential buttons work even if earlier bindEvents failed
+window.addEventListener('load', () => {
+    try {
+        const loadBtn = document.getElementById('loadRealChatsBtn');
+        if (loadBtn) loadBtn.addEventListener('click', () => chatReader.loadRealChats());
+    } catch (e) {
+        try { console.error('Defensive bindings failed', e); } catch (e2) {}
+    }
+});

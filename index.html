@@ -15,10 +15,47 @@
                 <div class="title-text">
                     <h1>GitHub Copilot Chat Reader</h1>
                     <p class="subtitle">Browse, explore, and <strong>SEARCH</strong> your GitHub Copilot conversations</p>
+                    <div class="title-blurb">Written by Michael Wegter</div>
                 </div>
             </div>
-            <div class="title-blurb">Written by Michael Wegter</div>
+            <div class="header-controls">
+                <button id="prefsBtn" title="Preferences" class="prefs-toggle">⚙️</button>
+            </div>
         </header>
+
+        <!-- Preferences Modal -->
+        <div id="prefsModal" class="modal" style="display:none;">
+            <div class="modal-content">
+                <h3>Preferences</h3>
+                <div class="pref-row">
+                    <label for="prefWatchPath">Watch path</label>
+                    <input type="text" id="prefWatchPath" placeholder="/absolute/path/to/workspaceStorage" style="width:100%;">
+                    <div style="margin-top:0.5rem;">
+                        <button id="chooseWatchPath">Choose folder...</button>
+                        <button id="setWatchPathBtn">Set watch path</button>
+                        <button id="autoDetectNow">Auto-detect now</button>
+                    </div>
+                </div>
+
+                <div class="pref-row" style="margin-top:1rem;">
+                    <label><input type="checkbox" id="prefAutoDetect"> Enable auto-detect on startup</label>
+                </div>
+
+                <hr>
+                <h4>Watcher Logs (live)</h4>
+                <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
+                    <label><input type="checkbox" id="prefShowStatus"> Show status logs</label>
+                    <label><input type="checkbox" id="prefVerbose"> Show verbose logs</label>
+                    <button id="applyWatcherConfig">Apply</button>
+                    <button id="clearLogsBtn">Clear</button>
+                </div>
+                <div id="watcherLogs" style="height:220px; overflow:auto; background:#101010; padding:8px; border-radius:6px; border:1px solid #2b2b2b; font-family:monospace; font-size:12px; color:#ddd;"></div>
+
+                <div style="margin-top:1rem; text-align:right;">
+                    <small style="color:#888;">Tip: Click the gear again to close</small>
+                </div>
+            </div>
+        </div>
 
         <div class="main-content">
             <!-- Left panel: Chat list -->
