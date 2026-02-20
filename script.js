@@ -58,6 +58,7 @@ class GitHubCopilotChatReader {
             if (typeof this.prefs.showStatus === 'undefined') this.prefs.showStatus = false;
             if (typeof this.prefs.verbose === 'undefined') this.prefs.verbose = false;
             if (typeof this.prefs.prefsOpen === 'undefined') this.prefs.prefsOpen = false;
+            if (typeof this.prefs.wrapCode === 'undefined') this.prefs.wrapCode = false;
             // reflect UI
             const chk = document.getElementById('prefAutoDetect');
             if (chk) chk.checked = !!this.prefs.autoDetect;
@@ -69,6 +70,11 @@ class GitHubCopilotChatReader {
             // restore prefs modal open state
             const prefsModal = document.getElementById('prefsModal');
             if (prefsModal) prefsModal.style.display = this.prefs.prefsOpen ? 'block' : 'none';
+            // Apply wrap preference to body class so CSS can react
+            try {
+                if (this.prefs.wrapCode) document.body.classList.add('wrap-code');
+                else document.body.classList.remove('wrap-code');
+            } catch (e) {}
         } catch (e) {
             this.prefs = { autoDetect: true };
         }
@@ -221,6 +227,36 @@ class GitHubCopilotChatReader {
         document.getElementById('chatSearchPrev').addEventListener('click', () => this.goToPreviousResult());
         document.getElementById('chatSearchNext').addEventListener('click', () => this.goToNextResult());
         document.getElementById('chatSearchClear').addEventListener('click', () => this.clearChatSearch());
+        // Wrap toggle button for code blocks
+        try {
+            const wrapBtn = document.getElementById('wrapCodeBtn');
+            if (wrapBtn) {
+                wrapBtn.addEventListener('click', () => {
+                    try {
+                        this.prefs = this.prefs || {};
+                        this.prefs.wrapCode = !this.prefs.wrapCode;
+                        this.savePreferences();
+                        if (this.prefs.wrapCode) {
+                            document.body.classList.add('wrap-code');
+                            wrapBtn.classList.add('active');
+                        } else {
+                            document.body.classList.remove('wrap-code');
+                            wrapBtn.classList.remove('active');
+                        }
+                    } catch (e) {}
+                });
+                // set initial state
+                try {
+                    if (this.prefs && this.prefs.wrapCode) {
+                        document.body.classList.add('wrap-code');
+                        wrapBtn.classList.add('active');
+                    } else {
+                        document.body.classList.remove('wrap-code');
+                        wrapBtn.classList.remove('active');
+                    }
+                } catch (e) {}
+            }
+        } catch (e) {}
         // Preferences modal controls will handle log-level toggles
         // Preferences modal
         const prefsBtn = document.getElementById('prefsBtn');
@@ -935,6 +971,7 @@ class GitHubCopilotChatReader {
                 if (request.response) {
                     const responses = Array.isArray(request.response) ? request.response : [request.response];
                     let currentMessage = '';
+                    const edits = [];
                     
                     for (const response of responses) {
                         // Handle different response kinds
@@ -946,7 +983,29 @@ class GitHubCopilotChatReader {
                             const fileName = response.uri.fsPath ? response.uri.fsPath.split('/').pop() : 'file';
                             currentMessage += `\n\n**Edited** ${fileName}`;
                         } else if (response.kind === 'textEditGroup') {
-                            // Skip the actual edit content, just note that an edit happened
+                            // Capture edit information for diff display
+                            try {
+                                const filePath = response.uri?.path || response.uri?.fsPath || '';
+                                const fileName = filePath.split('/').pop() || filePath;
+                                if (response.edits && Array.isArray(response.edits)) {
+                                    for (const editPair of response.edits) {
+                                        if (Array.isArray(editPair) && editPair.length > 0) {
+                                            for (const edit of editPair) {
+                                                if (edit.text && edit.range) {
+                                                    edits.push({
+                                                        file: fileName,
+                                                        fullPath: filePath,
+                                                        text: edit.text,
+                                                        range: edit.range
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (e) {
+                                // ignore parse errors
+                            }
                             continue;
                         } else if (response.kind === 'toolInvocationSerialized' || response.kind === 'prepareToolInvocation') {
                             // Skip tool invocation metadata
@@ -993,10 +1052,12 @@ class GitHubCopilotChatReader {
                     
                     // Flush any remaining message content
                     if (currentMessage.trim()) {
-                        messages.push({
+                        const msg = {
                             type: 'assistant',
                             content: currentMessage.trim()
-                        });
+                        };
+                        if (edits.length > 0) msg.edits = edits;
+                        messages.push(msg);
                     }
                 }
                 
@@ -1235,18 +1296,21 @@ class GitHubCopilotChatReader {
             return `
                 <div class="message ${role}">
                     <div class="message-header">${roleLabel}</div>
-                    <div class="message-content">${this.formatMessageContent(message.content)}</div>
+                    <div class="message-content">${this.formatMessageContent(message.content, message.edits)}</div>
                 </div>
             `;
         }).join('');
     }
 
-    formatMessageContent(content) {
+    formatMessageContent(content, edits) {
         // Basic markdown-like formatting for code blocks
         content = this.escapeHtml(content);
         
-        // Format code blocks
+        // Format code blocks (detect diff syntax)
         content = content.replace(/```(\w+)?\n([\s\S]*?)```/g, (match, lang, code) => {
+            if (lang === 'diff' || this.looksLikeDiff(code)) {
+                return this.renderDiffBlock(code.trim(), lang);
+            }
             return `<pre><code class="language-${lang || 'text'}">${code.trim()}</code></pre>`;
         });
         
@@ -1256,7 +1320,115 @@ class GitHubCopilotChatReader {
         // Format line breaks
         content = content.replace(/\n/g, '<br>');
         
+        // Append edit diffs if present
+        if (edits && Array.isArray(edits) && edits.length > 0) {
+            content += this.renderEdits(edits);
+        }
+        
         return content;
+    }
+
+    looksLikeDiff(code) {
+        // Heuristic: check if code has lines starting with +, -, or @@
+        const lines = code.split('\n');
+        let diffLikeLines = 0;
+        for (const line of lines.slice(0, 20)) {
+            if (/^[+\-@]/.test(line.trim())) diffLikeLines++;
+        }
+        return diffLikeLines > 2;
+    }
+
+    renderDiffBlock(code, lang) {
+        const lines = code.split('\n');
+        const diffLines = lines.map(line => {
+            let cls = 'diff-line';
+            if (line.startsWith('+')) cls += ' diff-add';
+            else if (line.startsWith('-')) cls += ' diff-remove';
+            else if (line.startsWith('@@')) cls += ' diff-header';
+            return `<div class="${cls}">${this.escapeHtml(line)}</div>`;
+        }).join('');
+        return `<div class="diff-viewer"><div class="diff-lang-label">${lang || 'diff'}</div><div class="diff-content">${diffLines}</div></div>`;
+    }
+
+    renderEdits(edits) {
+        let html = '<div class="edits-section">';
+        const fileGroups = {};
+        for (const edit of edits) {
+            if (!fileGroups[edit.file]) fileGroups[edit.file] = [];
+            fileGroups[edit.file].push(edit);
+        }
+        for (const [fileName, fileEdits] of Object.entries(fileGroups)) {
+            html += `<div class="edit-group"><div class="edit-file-header">📝 Edited: ${this.escapeHtml(fileName)}</div>`;
+            
+            // Merge and render edits
+            const mergedEdits = this.mergeConsecutiveEdits(fileEdits);
+            for (const edit of mergedEdits) {
+                html += this.renderSingleEdit(edit);
+            }
+            html += '</div>';
+        }
+        html += '</div>';
+        return html;
+    }
+
+    mergeConsecutiveEdits(edits) {
+        if (edits.length === 0) return [];
+        
+        // Sort by line number
+        const sorted = [...edits].sort((a, b) => {
+            const aStart = a.range?.startLineNumber || 0;
+            const bStart = b.range?.startLineNumber || 0;
+            return aStart - bStart;
+        });
+        
+        const merged = [];
+        let current = { ...sorted[0], lines: this.parseEditLines(sorted[0]) };
+        
+        for (let i = 1; i < sorted.length; i++) {
+            const next = sorted[i];
+            const nextLines = this.parseEditLines(next);
+            const currentEnd = current.range?.endLineNumber || 0;
+            const nextStart = next.range?.startLineNumber || 0;
+            
+            // Merge if consecutive or overlapping
+            if (nextStart <= currentEnd + 1) {
+                current.lines.push(...nextLines);
+                current.range = {
+                    startLineNumber: current.range?.startLineNumber || 0,
+                    endLineNumber: Math.max(currentEnd, next.range?.endLineNumber || 0)
+                };
+            } else {
+                merged.push(current);
+                current = { ...next, lines: nextLines };
+            }
+        }
+        merged.push(current);
+        return merged;
+    }
+
+    parseEditLines(edit) {
+        const lines = edit.text.split('\n');
+        const startLine = edit.range?.startLineNumber || 1;
+        return lines.map((content, idx) => ({
+            number: startLine + idx,
+            content: content,
+            type: 'added' // Default to added, could detect removals if we had old content
+        }));
+    }
+
+    renderSingleEdit(edit) {
+        if (!edit.lines || edit.lines.length === 0) return '';
+        
+        let html = '<div class="edit-block"><div class="edit-lines">';
+        for (const line of edit.lines) {
+            const lineClass = line.type === 'added' ? 'edit-line-added' : 'edit-line-removed';
+            html += `<div class="edit-line ${lineClass}">`;
+            html += `<span class="edit-line-number">${line.number}</span>`;
+            html += `<span class="edit-line-content">${this.escapeHtml(line.content)}</span>`;
+            html += '</div>';
+        }
+        html += '</div></div>';
+        return html;
     }
 
     updateChatCount() {

@@ -712,3 +712,171 @@ header p {
     #loadRealChatsBtn:hover {
         background-color: #1177bb; /* Slightly darker blue on hover */
     }
+
+/* Diff viewer styles */
+.diff-viewer {
+    margin: 1rem 0;
+    border: 1px solid #3e3e42;
+    border-radius: 6px;
+    background-color: #1e1e1e;
+    overflow: hidden;
+}
+
+.diff-lang-label {
+    background-color: #2d2d30;
+    padding: 0.4rem 0.8rem;
+    font-size: 0.75rem;
+    color: #888;
+    font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
+    border-bottom: 1px solid #3e3e42;
+}
+
+.diff-content {
+    max-height: 500px;
+    overflow-y: auto;
+    font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
+    font-size: 0.85rem;
+    line-height: 1.4;
+}
+
+.diff-line {
+    padding: 0.2rem 0.8rem;
+    white-space: pre;
+    overflow-x: auto;
+}
+
+.diff-add {
+    background-color: rgba(40, 180, 99, 0.2);
+    color: #88ff88;
+}
+
+.diff-remove {
+    background-color: rgba(248, 81, 73, 0.2);
+    color: #ff8888;
+}
+
+.diff-header {
+    background-color: rgba(100, 100, 200, 0.15);
+    color: #6ca6cd;
+    font-weight: bold;
+}
+
+/* Edit blocks section */
+.edits-section {
+    margin-top: 1rem;
+    border-top: 1px solid #3e3e42;
+    padding-top: 0.8rem;
+}
+
+.edit-group {
+    margin-bottom: 1rem;
+    border: 1px solid #3e3e42;
+    border-radius: 6px;
+    overflow: hidden;
+    background-color: #1e1e1e;
+}
+
+.edit-file-header {
+    background-color: #2d2d30;
+    padding: 0.5rem 0.8rem;
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: #e0e0e0;
+    border-bottom: 1px solid #3e3e42;
+}
+
+.edit-block {
+    border-bottom: 1px solid #2d2d30;
+}
+
+.edit-block:last-child {
+    border-bottom: none;
+}
+
+.edit-lines {
+    font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
+    font-size: 0.85rem;
+    line-height: 1.4;
+    background-color: #1a1a1a;
+    overflow: auto; /* single scrollbar for the whole block */
+}
+
+.edit-line {
+    display: flex;
+    align-items: stretch;
+    min-height: 1.4em;
+}
+
+.edit-line-number {
+    flex-shrink: 0;
+    width: 70px; /* widen to fit 3+ digit line numbers */
+    min-width: 70px;
+    padding: 0.1rem 0.6rem;
+    text-align: right;
+    color: #858585;
+    background-color: #1e1e1e;
+    border-right: 1px solid #3e3e42;
+    user-select: none;
+    -webkit-user-select: none;
+    -moz-user-select: none;
+    -ms-user-select: none;
+    white-space: nowrap; /* keep the whole number on one line */
+}
+
+.edit-line-content {
+    flex: 1;
+    padding: 0.1rem 0.8rem;
+    white-space: pre;
+    overflow: visible; /* parent .edit-lines provides scrolling */
+}
+
+/* When wrapping is enabled, make content wrap and hide horizontal overflow */
+body.wrap-code .edit-line-content {
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+body.wrap-code .edit-lines {
+    overflow-x: hidden;
+}
+
+/* Wrap-toggle button styling */
+.wrap-toggle {
+    background: transparent;
+    color: #9fb2c8;
+    border: 1px solid #2f2f33;
+    padding: 0.2rem 0.5rem;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.wrap-toggle:hover { background: rgba(255,255,255,0.02); }
+
+.edit-line-added {
+    background-color: rgba(40, 180, 99, 0.15);
+}
+
+.edit-line-added .edit-line-content {
+    color: #a5d6a7;
+}
+
+.edit-line-added .edit-line-content::before {
+    content: '+ ';
+    color: #4caf50;
+    font-weight: bold;
+}
+
+.edit-line-removed {
+    background-color: rgba(248, 81, 73, 0.15);
+}
+
+.edit-line-removed .edit-line-content {
+    color: #ef9a9a;
+}
+
+.edit-line-removed .edit-line-content::before {
+    content: '- ';
+    color: #f44336;
+    font-weight: bold;
+}
