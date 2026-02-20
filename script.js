@@ -1182,7 +1182,8 @@ class GitHubCopilotChatReader {
     renderChatList() {
         const chatList = document.getElementById('chatList');
         // preserve scroll position to avoid jarring jumps when only content updates
-        const prevScroll = chatList ? chatList.scrollTop : 0;
+        // If a preserved scroll value was provided by the caller (e.g. during server processing), prefer that
+        const prevScroll = (typeof this._preservedChatListScroll === 'number') ? this._preservedChatListScroll : (chatList ? chatList.scrollTop : 0);
 
         if (this.filteredChats.length === 0) {
             chatList.innerHTML = '<div class="loading">No chats found matching your search.</div>';
@@ -1210,8 +1211,45 @@ class GitHubCopilotChatReader {
             `;
         }).join('');
 
-        // restore previous scrollTop as close as possible
+        // restore previous scrollTop as close as possible (immediate best-effort)
         if (chatList) chatList.scrollTop = prevScroll;
+
+        // Schedule a post-render correction to handle layout timing (images, fonts, CSS)
+        (function(pScroll, pHeight, pClientH, elRef) {
+            try {
+                // Clear preserved values on the instance immediately to avoid reuse
+                try { delete this._preservedChatListScroll; } catch (e) {}
+                try { delete this._preservedChatListScrollHeight; } catch (e) {}
+                try { delete this._preservedChatListClientHeight; } catch (e) {}
+            } catch (e) {}
+
+            const applyCorrection = () => {
+                try {
+                    const el = elRef;
+                    if (!el) return;
+                    const newHeight = el.scrollHeight || 0;
+                    const clientH = el.clientHeight || 0;
+                    let desired;
+                    if (typeof pHeight === 'number' && pHeight > 0 && typeof pClientH === 'number' && pClientH > 0) {
+                        const prevBottomDist = pHeight - ((pScroll || 0) + pClientH);
+                        const NEAR_BOTTOM_PX = 40;
+                        if (prevBottomDist <= NEAR_BOTTOM_PX) {
+                            desired = Math.max(0, newHeight - clientH);
+                        } else if (prevBottomDist >= 0) {
+                            desired = Math.max(0, Math.min(newHeight - clientH, newHeight - prevBottomDist - clientH));
+                        } else {
+                            desired = Math.min(pScroll || 0, Math.max(0, newHeight - clientH));
+                        }
+                    } else {
+                        desired = Math.min(pScroll || 0, Math.max(0, newHeight - clientH));
+                    }
+                    el.scrollTop = desired;
+                } catch (e) {}
+            };
+
+            try { requestAnimationFrame(applyCorrection); } catch (e) {}
+            try { setTimeout(applyCorrection, 40); } catch (e) {}
+        }).call(this, prevScroll, this._preservedChatListScrollHeight, this._preservedChatListClientHeight, chatList);
     }
 
     restoreChatListScroll(prevScroll, prevScrollHeight) {
@@ -1220,19 +1258,8 @@ class GitHubCopilotChatReader {
             if (!el) return;
             const newHeight = el.scrollHeight || 0;
             const clientH = el.clientHeight || 0;
-            let desired = (typeof prevScroll === 'number') ? prevScroll : 0;
-            // Prefer preserving distance from bottom when possible
-            if (typeof prevScrollHeight === 'number' && prevScrollHeight > 0) {
-                const offsetFromBottom = prevScrollHeight - (prevScroll || 0);
-                if (offsetFromBottom >= 0) {
-                    desired = Math.max(0, newHeight - offsetFromBottom);
-                } else {
-                    desired = Math.min(desired, Math.max(0, newHeight - clientH));
-                }
-            } else {
-                desired = Math.min(desired, Math.max(0, newHeight - clientH));
-            }
-
+            // Simple viewer-style restore: prefer original scrollTop but clamp to bottom if content shrank/grew
+            const desired = Math.min((typeof prevScroll === 'number' ? prevScroll : 0), Math.max(0, newHeight - clientH));
             try { el.scrollTop = desired; } catch (e) {}
             try { requestAnimationFrame(() => { try { el.scrollTop = desired; } catch (e) {} }); } catch (e) {}
             try { setTimeout(() => { try { el.scrollTop = desired; } catch (e) {} }, 50); } catch (e) {}
@@ -1985,6 +2012,18 @@ class GitHubCopilotChatReader {
         const chatList = document.getElementById('chatList');
         const fileInfo = document.getElementById('fileInfo');
 
+        // Capture current chat list scroll/size BEFORE we touch the DOM, so we can restore it later
+        let capturedChatListScroll = 0;
+        let capturedChatListScrollHeight = 0;
+        let capturedChatListClientHeight = 0;
+        try {
+            if (chatList) {
+                capturedChatListScroll = chatList.scrollTop || 0;
+                capturedChatListScrollHeight = chatList.scrollHeight || 0;
+                capturedChatListClientHeight = chatList.clientHeight || 0;
+            }
+        } catch (e) {}
+
         // Defensive UI updates: only touch DOM if elements exist to avoid throwing
         try { if (loadButton) { loadButton.disabled = true; loadButton.textContent = 'Processing...'; } } catch (e) {}
         try { if (chatList) chatList.innerHTML = '<div class="loading"><div class="spinner"></div>Processing workspace storage...</div>'; } catch (e) {}
@@ -2220,17 +2259,27 @@ class GitHubCopilotChatReader {
             // Sort chats and reapply filters only if the list changed (preserve scroll otherwise)
             // Preserve chat list scroll position across updates
             const chatListEl = document.getElementById('chatList');
-            const prevChatListScroll = (typeof initialChatListScroll !== 'undefined') ? initialChatListScroll : (chatListEl ? chatListEl.scrollTop : 0);
-            const prevChatListScrollHeight = (typeof initialChatListScrollHeight !== 'undefined') ? initialChatListScrollHeight : (chatListEl ? chatListEl.scrollHeight : 0);
+            // Use captured values (from before we overwrote the DOM) when available
+            const prevChatListScroll = (typeof capturedChatListScroll !== 'undefined' && capturedChatListScroll !== null) ? capturedChatListScroll : (chatListEl ? chatListEl.scrollTop : 0);
+            const prevChatListScrollHeight = (typeof capturedChatListScrollHeight !== 'undefined' && capturedChatListScrollHeight !== null) ? capturedChatListScrollHeight : (chatListEl ? chatListEl.scrollHeight : 0);
+            const prevChatListClientHeight = (typeof capturedChatListClientHeight !== 'undefined' && capturedChatListClientHeight !== null) ? capturedChatListClientHeight : (chatListEl ? chatListEl.clientHeight : 0);
 
             this.chats.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
             if (listChanged) {
+                // Provide preserved scroll values so renderChatList can use them immediately
+                try { this._preservedChatListScroll = prevChatListScroll; } catch (e) {}
+                try { this._preservedChatListScrollHeight = prevChatListScrollHeight; } catch (e) {}
+                try { this._preservedChatListClientHeight = prevChatListClientHeight; } catch (e) {}
+
                 this.filterChats(this.currentSearchTerm || '');
-                // Restore previous scroll as close as possible
+                // Ensure final restore in case rendering didn't honor the preserved value
                 try { this.restoreChatListScroll(prevChatListScroll, prevChatListScrollHeight); } catch (e) {}
             } else {
                 // nothing changed that affects the list - keep current rendering and just update counters
                 this.updateChatCount();
+                try { this._preservedChatListScroll = prevChatListScroll; } catch (e) {}
+                try { this._preservedChatListScrollHeight = prevChatListScrollHeight; } catch (e) {}
+                try { this._preservedChatListClientHeight = prevChatListClientHeight; } catch (e) {}
                 try { this.restoreChatListScroll(prevChatListScroll, prevChatListScrollHeight); } catch (e) {}
             }
             try { if (fileInfo) fileInfo.textContent = `✅ Loaded ${chatFiles} chat sessions from watcher`; } catch (e) {}
