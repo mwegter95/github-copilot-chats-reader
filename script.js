@@ -260,6 +260,7 @@ class GitHubCopilotChatReader {
         // Preferences modal controls will handle log-level toggles
         // Preferences modal
         const prefsBtn = document.getElementById('prefsBtn');
+        const toggleNavBtn = document.getElementById('toggleNavBtn');
         const prefsModal = document.getElementById('prefsModal');
         const prefAutoDetect = document.getElementById('prefAutoDetect');
         const setWatchPathBtn = document.getElementById('setWatchPathBtn');
@@ -320,6 +321,14 @@ class GitHubCopilotChatReader {
                         this.prefs.showStatus = !!cfg.showStatus;
                         this.savePreferences();
                     }
+                } catch (e) {}
+            });
+        }
+
+        if (toggleNavBtn) {
+            toggleNavBtn.addEventListener('click', () => {
+                try {
+                    document.body.classList.toggle('nav-open');
                 } catch (e) {}
             });
         }
@@ -1287,6 +1296,13 @@ class GitHubCopilotChatReader {
                 document.getElementById('chatSearchInput').value = globalSearchTerm;
                 this.performChatSearch(globalSearchTerm);
             }
+
+            // On small screens, close the nav drawer after selecting a chat
+            try {
+                if (window.innerWidth && window.innerWidth < 900) {
+                    document.body.classList.remove('nav-open');
+                }
+            } catch (e) {}
         }
     }
 
