@@ -118,3 +118,44 @@ A lightweight web app to browse and read GitHub Copilot chat sessions stored by 
   - `WATCHER_VERBOSE=1` — enable verbose debug logs
   - `WATCHER_SHOW_STATUS=1` — enable status/info logs (recommended when you want concise output)
 
+## New: Optional robust watcher server
+
+If the bundled watcher previously returned very large payloads you may hit Node's
+"RangeError: Invalid string length" when the server JSON.stringifies a huge array. To avoid
+that, an optional bounded watcher implementation is provided at:
+
+- File: server/watcher-server.js
+
+This server enforces per-file and total-size limits and a `limit` parameter so
+the `/workspace-files` response is always bounded and cannot blow past V8 string
+limits.
+
+Run it with:
+
+```bash
+# from the project root
+node server/watcher-server.js
+```
+
+Environment variables:
+
+- `WORKSPACE_ROOT` — path to the folder to scan (defaults to CWD)
+- `PORT` — server port (defaults to 3001)
+
+Query parameters supported by `/workspace-files`:
+
+- `limit` — max number of files to return (defaults to 200)
+- `maxFileSize` — per-file size cap in bytes (defaults to 5*1024*1024)
+- `maxTotalBytes` — total bytes cap for the response (defaults to 100*1024*1024)
+- `filter` — a JS-style regex string to filter relative file paths (defaults to '/chatSessions/.+\\.json$')
+
+Example:
+
+```bash
+# return up to 200 chat JSONs only
+curl 'http://localhost:3001/workspace-files?limit=200'
+```
+
+If you prefer streaming, consider adding an NDJSON endpoint that writes one JSON-per-line
+to avoid building a single large in-memory string.
+

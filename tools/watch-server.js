@@ -198,23 +198,23 @@ async function startWatcher(dir) {
         if (!rel.startsWith('..')) pendingChanges.add(rel);
       }
 
-      // Only consider changes under chatSessions or chatEditingSessions as relevant
-      // Only consider changes under chatSessions or chatEditingSessions as relevant
-      if (rel.includes('/chatSessions/') || rel.includes('/chatEditingSessions/')) {
-        // Only schedule a broadcast if there are pending changes (avoid broadcasting empty arrays)
-        if (!pendingChanges || pendingChanges.size === 0) {
-          try { console.debug('No pendingChanges to broadcast for', rel); } catch (e) {}
-        } else {
-          if (pendingTimer) clearTimeout(pendingTimer);
-          pendingTimer = setTimeout(() => {
+      // Schedule a debounced broadcast for any pending changes so clients receive all new/updated files.
+      // This intentionally removes the previous restriction to specific subpaths so no new chats are missed.
+      try {
+        if (pendingTimer) clearTimeout(pendingTimer);
+        pendingTimer = setTimeout(() => {
+          try {
             const paths = Array.from(pendingChanges);
             pendingChanges.clear();
             pendingTimer = null;
-            // Log what we're about to broadcast for debugging
             try { console.info('Broadcasting changed paths:', paths.length, paths.slice(0, 20)); } catch (e) {}
             broadcast({ type: 'changed', paths });
-          }, BROADCAST_DEBOUNCE_MS);
-        }
+          } catch (e) {
+            console.error('Error during broadcast timer handler', e);
+          }
+        }, BROADCAST_DEBOUNCE_MS);
+      } catch (e) {
+        console.error('Failed to schedule broadcast', e);
       }
     } catch (e) {
       console.error('Error handling FS event', e);
@@ -259,9 +259,55 @@ app.get('/workspace-files', async (req, res) => {
       return res.json(list);
     }
 
-    const list = Array.from(filesMap.values());
-    try { console.debug('/workspace-files returning all files count=', list.length); } catch (e) {}
-    res.json(list);
+    // No explicit `paths` requested — return a bounded list.
+    // Support query params to keep responses safe for large workspaces.
+    const limit = Math.max(1, Number(req.query.limit) || 200);
+    const maxFileSize = Number(req.query.maxFileSize) || 5 * 1024 * 1024; // 5 MB
+    const maxTotalBytes = Number(req.query.maxTotalBytes) || 100 * 1024 * 1024; // 100 MB
+    // Default to returning JSON files (keep prior behavior of returning all .json)
+    const filterRegex = req.query.filter || '\\.json$';
+    // Build a RegExp from a string like '/pattern/flags' or a plain pattern
+    let re;
+    try {
+      if (/^\/.+\/[gimsuy]*$/.test(filterRegex)) {
+        const parts = filterRegex.split('/');
+        const flags = parts.pop();
+        const body = parts.slice(1).join('/');
+        re = new RegExp(body, flags);
+      } else {
+        re = new RegExp(filterRegex, 'i');
+      }
+    } catch (e) {
+      re = new RegExp('/chatSessions/.+\\.json$', 'i');
+    }
+
+    const all = Array.from(filesMap.values());
+    try { console.debug('/workspace-files: candidate files count=', all.length); } catch (e) {}
+
+    const out = [];
+    let total = 0;
+    for (const f of all) {
+      try {
+        if (!f || !f.webkitRelativePath) continue;
+        if (!re.test(f.webkitRelativePath)) continue;
+        // guard per-file size (based on content length)
+        const size = Buffer.byteLength(String(f.content || ''), 'utf8');
+        if (size > maxFileSize) continue;
+        if (total + size > maxTotalBytes) break;
+        // skip obvious binary-looking files
+        if (String(f.content || '').indexOf('\u0000') !== -1) continue;
+
+        out.push(f);
+        total += size;
+        if (out.length >= limit) break;
+      } catch (e) {
+        // skip problematic file
+        continue;
+      }
+    }
+
+    try { console.debug('/workspace-files returning bounded list count=', out.length, 'totalBytes=', total); } catch (e) {}
+    return res.json(out);
   } catch (e) {
     res.status(500).json({ error: String(e) });
   }

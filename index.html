@@ -66,7 +66,7 @@
                         <button class="mode-btn active" id="textModeBtn" data-mode="text">Text</button>
                         <button class="mode-btn" id="regexModeBtn" data-mode="regex">Regex</button>
                     </div>
-                    <input type="text" id="searchInput" placeholder="Search chats..." style="flex: 1;">
+                    <input type="text" id="searchInput" placeholder="Search chats..." autocomplete="off" style="flex: 1;">
                 </div>
                 <input type="file" id="fileInput" webkitdirectory directory multiple style="display: none;">
                 <button id="loadRealChatsBtn">Select Workspace Storage Folder</button>
@@ -94,7 +94,7 @@
                                 <button class="mode-btn active" id="chatSearchTextModeBtn" data-mode="text">Text</button>
                                 <button class="mode-btn" id="chatSearchRegexModeBtn" data-mode="regex">Regex</button>
                             </div>
-                            <input type="text" id="chatSearchInput" placeholder="Search in this chat...">
+                            <input type="text" id="chatSearchInput" placeholder="Search in this chat..." autocomplete="off">
                             <button id="chatSearchPrev">↑</button>
                             <button id="chatSearchNext">↓</button>
                             <button id="chatSearchClear">Clear</button>
@@ -105,12 +105,14 @@
                         <span id="chatDate"></span>
                         <span id="chatWorkspace"></span>
                     </div>
-                    <div style="display:flex; align-items:center; justify-content:space-between; width:100%;">
-                        <div class="chat-folder" id="chatFolder" style="display: block;">Storage Folder: 57317d4c5c92af9fd8391fb72c9abd03</div>
-                        <div style="margin-left:12px;">
+                    <div id="chatControlsRow" style="display:none; align-items:center; justify-content:space-between; width:100%;">
+                        <div class="chat-folder" id="chatFolder" style="display: none;"></div>
+                        <div style="margin-left:12px; display:flex; gap:8px; align-items:center;">
                             <button id="wrapCodeBtn" class="mode-btn" title="Wrap codeblock text">Wrap Codeblock Text</button>
+                            <button id="showJsonBtn" class="mode-btn" title="Show in JSON">Show in JSON</button>
                         </div>
                     </div>
+                    <div id="chatFilePath" style="margin-top:6px; font-size:0.85rem; color:#9fb2c8; display:none;"></div>
                 </div>
                 
                 <!-- In-chat search overlay -->
@@ -119,28 +121,56 @@
                         <button class="mode-btn active" id="overlayTextModeBtn" data-mode="text">Text</button>
                         <button class="mode-btn" id="overlayRegexModeBtn" data-mode="regex">Regex</button>
                     </div>
-                    <input type="text" id="inChatSearchInput" placeholder="Search in chat...">
+                    <input type="text" id="inChatSearchInput" placeholder="Search in chat..." autocomplete="off">
                     <button id="prevResult">↑</button>
                     <button id="nextResult">↓</button>
                     <span class="search-counter" id="searchCounter">0/0</span>
                     <button id="closeSearch">✕</button>
                 </div>
                 
-                <div id="chatContent" class="chat-content">
-                    <div class="welcome-message">
-                        <h3>GitHub Copilot Chat Reader</h3>
-                        <p>Click "Select Workspace Storage Folder" to browse your GitHub Copilot chat history.</p>
-                        <p>Navigate to and select your entire <code>workspaceStorage</code> folder.</p>
-                        <div class="path-hint">
-                            <strong>Default location:</strong><br>
-                            <code>~/Library/Application Support/Code/User/workspaceStorage/</code>
+                <div class="viewer-split">
+                    <div id="messagesPane" class="messages-pane">
+                        <div id="chatContent" class="chat-content">
+                            <div class="welcome-message">
+                                <h3>GitHub Copilot Chat Reader</h3>
+                                <p>Click "Select Workspace Storage Folder" to browse your GitHub Copilot chat history.</p>
+                                <p>Navigate to and select your entire <code>workspaceStorage</code> folder.</p>
+                                <div class="path-hint">
+                                    <strong>Default location:</strong><br>
+                                    <code>~/Library/Application Support/Code/User/workspaceStorage/</code>
+                                </div>
+                            </div>
                         </div>
                     </div>
+
+                    <div id="jsonPane" class="json-pane" style="display:none;">
+                        <div class="json-pane-header" style="display:flex; justify-content:space-between; align-items:center; padding:0.6rem; background:#232326; border-bottom:1px solid #333;">
+                            <div id="jsonPaneTitle" style="font-family:monospace; color:#9fb2c8; font-size:0.9rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+                            <div style="display:flex; gap:8px;">
+                                <button id="copyJsonBtn" class="mode-btn" title="Copy JSON">Copy</button>
+                                <button id="closeJsonBtn" class="mode-btn" title="Close JSON">✕</button>
+                            </div>
+                        </div>
+
+                        <div id="jsonPaneBlurb" class="json-pane-blurb" style="padding:0.6rem 1rem; font-size:0.9rem; color:#9fb2c8; border-bottom:1px solid #222; background:#171718;">
+                            Tip: Click a message in the chat viewer to highlight its source in this JSON view.
+                        </div>
+
+                        <div id="jsonMessagesContainer" class="json-messages-container" style="padding:0.8rem; overflow:auto;">
+                            <!-- Rendered JSON message boxes will appear here -->
+                        </div>
+
+                        <pre id="jsonViewerContent" class="json-viewer-content" style="padding:1rem; overflow:auto; height:0; font-family:Menlo, Monaco, monospace; display:none;"></pre>
+                    </div>
                 </div>
+                
             </div>
         </div>
     </div>
 
+    <!-- External libs for Markdown rendering and sanitization -->
+    <script src="https://cdn.jsdelivr.net/npm/marked@4.3.0/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@2.4.0/dist/purify.min.js"></script>
     <script src="script.js"></script>
 </body>
 </html>
