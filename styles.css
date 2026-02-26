@@ -566,6 +566,16 @@
         background: #ff6b35;
         color: #fff;
     }
+
+    /* Temporary snippet marker used for precise scroll targeting */
+    .json-snippet-marker {
+        background: rgba(255, 215, 0, 0.25);
+        border-radius: 2px;
+    }
+    .json-snippet-marker.current {
+        background: #ff6b35;
+        color: #fff;
+    }
     
 
     .chat-search-box {

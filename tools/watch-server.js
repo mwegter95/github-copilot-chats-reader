@@ -260,10 +260,11 @@ app.get('/workspace-files', async (req, res) => {
     }
 
     // No explicit `paths` requested — return a bounded list.
-    // Support query params to keep responses safe for large workspaces.
-    const limit = Math.max(1, Number(req.query.limit) || 200);
-    const maxFileSize = Number(req.query.maxFileSize) || 5 * 1024 * 1024; // 5 MB
-    const maxTotalBytes = Number(req.query.maxTotalBytes) || 100 * 1024 * 1024; // 100 MB
+    // Raise the defaults so full fetches aren’t truncated for very large workspaces.
+    // You can still override via query params: ?limit=...&maxFileSize=...&maxTotalBytes=...
+    const limit = (typeof req.query.limit !== 'undefined') ? Math.max(1, Number(req.query.limit)) : 1000000;
+    const maxFileSize = (typeof req.query.maxFileSize !== 'undefined' && isFinite(Number(req.query.maxFileSize))) ? Number(req.query.maxFileSize) : 200 * 1024 * 1024; // 200 MB per file
+    const maxTotalBytes = (typeof req.query.maxTotalBytes !== 'undefined' && isFinite(Number(req.query.maxTotalBytes))) ? Number(req.query.maxTotalBytes) : Infinity; // no total-byte cap by default
     // Default to returning JSON files (keep prior behavior of returning all .json)
     const filterRegex = req.query.filter || '\\.json$';
     // Build a RegExp from a string like '/pattern/flags' or a plain pattern
@@ -278,7 +279,8 @@ app.get('/workspace-files', async (req, res) => {
         re = new RegExp(filterRegex, 'i');
       }
     } catch (e) {
-      re = new RegExp('/chatSessions/.+\\.json$', 'i');
+      // Fallback to returning all .json files by default (safe fallback)
+      re = new RegExp('\\.json$', 'i');
     }
 
     const all = Array.from(filesMap.values());
@@ -293,7 +295,7 @@ app.get('/workspace-files', async (req, res) => {
         // guard per-file size (based on content length)
         const size = Buffer.byteLength(String(f.content || ''), 'utf8');
         if (size > maxFileSize) continue;
-        if (total + size > maxTotalBytes) break;
+        if (maxTotalBytes !== Infinity && total + size > maxTotalBytes) break;
         // skip obvious binary-looking files
         if (String(f.content || '').indexOf('\u0000') !== -1) continue;
 
