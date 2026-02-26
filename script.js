@@ -131,7 +131,7 @@ class GitHubCopilotChatReader {
         } catch (e) { return null; }
     }
 
-    searchJson() {
+    async searchJson() {
         try {
             const qEl = document.getElementById('jsonSearchInput');
             if (!qEl) return;
@@ -139,6 +139,10 @@ class GitHubCopilotChatReader {
             const isRegex = document.getElementById('jsonSearchRegexModeBtn')?.classList.contains('active');
             const container = document.getElementById('jsonMessagesContainer');
             if (!container) return;
+            // Ensure all JSON message blocks are hydrated so search operates over the full DOM
+            try {
+                if (this.selectedChat) await this.hydrateAllJsonMessages(this.selectedChat);
+            } catch (e) {}
             // track user scrolls so we don’t fight them when re-centering
             try {
                 if (!container._jsonScrollHooked) {
@@ -3364,7 +3368,7 @@ class GitHubCopilotChatReader {
                                 for (const el of all) {
                                     try {
                                         const idx = Number(el.dataset && el.dataset.msgIndex);
-                                        if (!Number.isNaN(idx)) await this._forceHydrateJsonMessage(chat, idx, el);
+                                        if (!Number.isNaN(idx)) await this._forceHydrateJsonMessage(this.selectedChat || null, idx, el);
                                     } catch (e) {}
                                 }
                             } catch (e) {}
@@ -3426,6 +3430,32 @@ class GitHubCopilotChatReader {
             contentDiv.style.display = '';
 
             try { msgEl.dataset.hydrated = '1'; } catch (e) {}
+        } catch (e) {}
+    }
+
+    // Ensure all .json-message blocks for a chat are hydrated (used before performing a full JSON search)
+    async hydrateAllJsonMessages(chat) {
+        try {
+            if (!chat) return;
+            const container = document.getElementById('jsonMessagesContainer');
+            if (!container) return;
+            // If not rendered yet, render them first
+            if (this._renderedJsonForChatId !== chat.id) {
+                try { await this.renderJsonPaneMessages(chat); } catch (e) {}
+            }
+            const msgs = Array.from(container.querySelectorAll('.json-message'));
+            const BATCH = 12;
+            for (let i = 0; i < msgs.length; i++) {
+                try {
+                    const el = msgs[i];
+                    const idx = Number(el.dataset && el.dataset.msgIndex);
+                    if (Number.isNaN(idx)) continue;
+                    await this._forceHydrateJsonMessage(chat, idx, el);
+                } catch (e) {}
+                if (i % BATCH === 0) {
+                    try { await this._afterNextPaint(); } catch (e) {}
+                }
+            }
         } catch (e) {}
     }
 
