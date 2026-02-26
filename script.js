@@ -176,10 +176,8 @@ class GitHubCopilotChatReader {
             const isRegex = document.getElementById('jsonSearchRegexModeBtn')?.classList.contains('active');
             const container = document.getElementById('jsonMessagesContainer');
             if (!container) return;
-            // Ensure all JSON message blocks are hydrated so search operates over the full DOM
-            try {
-                if (this.selectedChat) await this.hydrateAllJsonMessages(this.selectedChat);
-            } catch (e) {}
+            // Do not hydrate the entire DOM for search; we'll scan lightweight
+            // per-message `data-sourceText` and hydrate only matching windows.
             // track user scrolls so we don’t fight them when re-centering
             try {
                 if (!container._jsonScrollHooked) {
@@ -222,10 +220,38 @@ class GitHubCopilotChatReader {
             const MAX_JSON_HIGHLIGHTS = 400;
             let createdHighlights = 0;
 
+            // First, scan the lightweight per-message source text (no DOM hydration needed)
             const msgEls = Array.from(container.querySelectorAll('.json-message'));
+            const matchIdxs = new Set();
             for (const el of msgEls) {
                 try {
-                    // find pre inside message (if present) and walk text nodes
+                    const src = el.dataset.sourceText || '';
+                    if (!src) continue;
+                    re.lastIndex = 0;
+                    let m;
+                    while ((m = re.exec(src)) !== null) {
+                        this._jsonSearchMatchesFull.push({ msgEl: el, msgIndex: Number(el.dataset.msgIndex || -1), text: m[0], start: m.index, length: m[0].length });
+                        matchIdxs.add(Number(el.dataset.msgIndex || -1));
+                        if (m.index === re.lastIndex) re.lastIndex++;
+                        if (this._jsonSearchMatchesFull.length >= MAX_JSON_HIGHLIGHTS) break;
+                    }
+                } catch (e) {}
+                if (this._jsonSearchMatchesFull.length >= MAX_JSON_HIGHLIGHTS) break;
+            }
+
+            // Hydrate only the messages that had matches (plus a small window)
+            try {
+                for (const idx of Array.from(matchIdxs)) {
+                    if (typeof idx === 'number' && !Number.isNaN(idx)) {
+                        await this.hydrateJsonWindow(this.selectedChat, idx, 2);
+                    }
+                }
+            } catch (e) { console.debug('searchJson: hydrateJsonWindow failed', e); }
+
+            // Now materialize DOM highlights only for hydrated messages
+            for (const el of msgEls) {
+                try {
+                    if (!(el.dataset && el.dataset.hydrated === '1')) continue;
                     const pre = el.querySelector && el.querySelector('pre') ? el.querySelector('pre') : el;
                     const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT, null, false);
                     let node;
@@ -242,6 +268,7 @@ class GitHubCopilotChatReader {
                             let m;
                             while ((m = re.exec(text)) !== null) {
                                 hit = true;
+                                // record logical match
                                 this._jsonSearchMatchesFull.push({ msgEl: el, node, text: m[0], start: nodeOffset + m.index, length: m[0].length });
                                 if (createdHighlights < MAX_JSON_HIGHLIGHTS) {
                                     if (m.index > lastIndex) frag.appendChild(document.createTextNode(text.slice(lastIndex, m.index)));
@@ -2173,8 +2200,8 @@ class GitHubCopilotChatReader {
 
             try { await this.renderJsonPaneMessages(chat); } catch (e) {}
 
-            // Eagerly hydrate all json messages so click-to-scroll/search operate on full DOM
-            try { await this.hydrateAllJsonMessages(chat); } catch (e) { console.debug('showJsonForMessage: hydrateAllJsonMessages failed', e); }
+            // Hydrate a focused window around the top of the chat for quick viewing
+            try { await this.hydrateJsonWindow(chat, 0, 15); } catch (e) { console.debug('showJsonForMessage: hydrateJsonWindow failed', e); }
 
             // Hide title (we only show the tip blurb)
             const title = document.getElementById('jsonPaneTitle');
@@ -2283,19 +2310,19 @@ class GitHubCopilotChatReader {
             }
             container.appendChild(frag);
 
-            // Hydrate messages in small batches to avoid blocking the main thread
-            // for long periods (prevents slow 'click' handlers). We still hydrate
-            // every message, but yield between small chunks so UI remains responsive.
-            const CHUNK = 6;
-            for (let i = 0; i < pendingEls.length; i += CHUNK) {
-                if (this._jsonRenderGeneration !== gen) break; // cancelled
-                const end = Math.min(i + CHUNK, pendingEls.length);
-                for (let j = i; j < end; j++) {
-                    try { this._hydrateJsonMessage(pendingEls[j]); } catch (e) {}
-                }
-                // Yield to the event loop so the browser can process input and paint
-                await new Promise(resolve => setTimeout(resolve, 0));
+            // Hydrate an initial visible window to avoid freezing the main thread.
+            const INITIAL_HYDRATE = 15;
+            for (let i = 0; i < Math.min(INITIAL_HYDRATE, pendingEls.length); i++) {
+                if (this._jsonRenderGeneration !== gen) break;
+                try {
+                    const { msgEl } = pendingEls[i];
+                    const idx = Number(msgEl.dataset && msgEl.dataset.msgIndex);
+                    if (!Number.isNaN(idx)) await this._forceHydrateJsonMessage(chat, idx, msgEl);
+                } catch (e) {}
             }
+
+            // Background: gradually hydrate the rest during idle time
+            try { this.backgroundHydrateAllJsonMessages(chat); } catch (e) {}
 
             this._renderedJsonForChatId = chat.id;
         } catch (e) {
@@ -2392,8 +2419,24 @@ class GitHubCopilotChatReader {
                 if (!chat) return;
                 const container = document.getElementById('jsonMessagesContainer');
                 if (!container) return;
-                // Eagerly hydrate ALL JSON message blocks before proceeding!
-                try { await this.hydrateAllJsonMessages(chat); } catch (e) { console.debug('highlightJsonMessageForChatIndex: hydrateAllJsonMessages failed', e); }
+                // Hydrate a small window around the target message to ensure it's present
+                try { await this.hydrateJsonWindow(chat, chatMsgIndex, 2); } catch (e) { console.debug('highlightJsonMessageForChatIndex: hydrateJsonWindow failed', e); }
+
+                // Ensure the newly-inserted <pre> nodes are painted and text nodes are normalized
+                try {
+                    await this._afterNextPaint();
+                } catch (e) {}
+                try {
+                    const maybeEl = container.querySelector(`.json-message[data-msg-index="${chatMsgIndex}"]`);
+                    if (maybeEl) {
+                        const maybePre = maybeEl.querySelector && maybeEl.querySelector('pre');
+                        if (maybePre) {
+                            try { maybePre.getBoundingClientRect(); } catch (e) {}
+                            try { this.normalizeTextNodes(maybePre); } catch (e) {}
+                            try { await this._afterNextPaint(); } catch (e) {}
+                        }
+                    }
+                } catch (e) {}
 
                 const el = container.querySelector(`.json-message[data-msg-index="${chatMsgIndex}"]`);
                 if (!el) return;
@@ -3585,6 +3628,112 @@ class GitHubCopilotChatReader {
 
             try { msgEl.dataset.hydrated = '1'; } catch (e) {}
             try { console.debug('forceHydrate: hydrated msgIndex', msgIndex, 'for chat', chat && chat.id); } catch (e) {}
+            // Force a paint/layout so the browser materializes the new <pre> immediately
+            try {
+                if (pre && pre.getBoundingClientRect) pre.getBoundingClientRect();
+                await this._afterNextPaint();
+                try { console.debug('forceHydrate: painted msgIndex', msgIndex); } catch (e) {}
+            } catch (e) { /* ignore */ }
+        } catch (e) {}
+    }
+
+    // Quick hydrate variant that does not await a paint. Useful for bulk hydration
+    // where awaiting per-item paints causes UI freezes. Marks dataset.hydrated
+    // and inserts the <pre> but returns immediately.
+    _forceHydrateJsonMessageQuick(chat, msgIndex, msgEl) {
+        try {
+            if (!chat || !msgEl) return;
+            const already = msgEl.dataset && msgEl.dataset.hydrated === '1';
+            if (already) return;
+
+            const contentDiv = msgEl.querySelector('.json-message-content');
+            if (!contentDiv) return;
+            contentDiv.innerHTML = '';
+
+            const message = chat.messages[msgIndex];
+            if (!message) return;
+            let snippetForJson = null;
+            if (chat.originalRequests && typeof message._requestIndex !== 'undefined') {
+                snippetForJson = chat.originalRequests[message._requestIndex] || null;
+            } else {
+                snippetForJson = { role: message.type, content: message.content };
+            }
+
+            let jsonSnippet = '';
+            try {
+                const displayJson = this.pruneNoise(snippetForJson || {});
+                jsonSnippet = JSON.stringify(displayJson, null, 2);
+            } catch (e) { try { jsonSnippet = String(snippetForJson); } catch (e2) { jsonSnippet = ''; } }
+
+            const full = document.createElement('div');
+            full.className = 'json-message-full';
+            full.style.padding = '0.5rem 1rem';
+
+            const pre = document.createElement('pre');
+            pre.style.margin = '0';
+            pre.style.whiteSpace = 'pre-wrap';
+            pre.style.overflowX = 'auto';
+
+            pre.textContent = jsonSnippet;
+            full.appendChild(pre);
+            contentDiv.appendChild(full);
+            contentDiv.style.display = '';
+
+            try { msgEl.dataset.hydrated = '1'; } catch (e) {}
+            try { console.debug('forceHydrateQuick: hydrated msgIndex', msgIndex); } catch (e) {}
+        } catch (e) {}
+    }
+
+    // Hydrate a range (window) of JSON messages around a center index.
+    async hydrateJsonWindow(chat, centerIdx, windowSize = 5) {
+        try {
+            if (!chat) return;
+            const container = document.getElementById('jsonMessagesContainer');
+            if (!container) return;
+            const msgs = Array.from(container.querySelectorAll('.json-message'));
+            const minIdx = Math.max(0, centerIdx - windowSize);
+            const maxIdx = Math.min(msgs.length - 1, centerIdx + windowSize);
+            for (let i = minIdx; i <= maxIdx; i++) {
+                try {
+                    const m = msgs[i];
+                    const idx = Number(m.dataset && m.dataset.msgIndex);
+                    if (Number.isNaN(idx)) continue;
+                    if (m.dataset && m.dataset.hydrated === '1') continue;
+                    await this._forceHydrateJsonMessage(chat, idx, m);
+                } catch (e) {}
+            }
+        } catch (e) {}
+    }
+
+    // Background hydrator that uses requestIdleCallback where available to gradually
+    // hydrate the remainder without blocking user interactions.
+    backgroundHydrateAllJsonMessages(chat) {
+        try {
+            const container = document.getElementById('jsonMessagesContainer');
+            if (!container || !chat) return;
+            const msgs = Array.from(container.querySelectorAll('.json-message'));
+            let idx = 0;
+            const step = (deadline) => {
+                try {
+                    while (idx < msgs.length && (deadline ? deadline.timeRemaining() > 8 : true)) {
+                        const m = msgs[idx];
+                        try {
+                            const msgIdx = Number(m.dataset && m.dataset.msgIndex);
+                            if (!Number.isNaN(msgIdx) && m.dataset.hydrated !== '1') {
+                                // quick hydrate (non-awaiting) to keep UI snappy
+                                this._forceHydrateJsonMessageQuick(chat, msgIdx, m);
+                            }
+                        } catch (e) {}
+                        idx++;
+                    }
+                } catch (e) {}
+                if (idx < msgs.length) {
+                    if (window.requestIdleCallback) window.requestIdleCallback(step, { timeout: 500 });
+                    else setTimeout(() => step({ timeRemaining: () => 20 }), 100);
+                }
+            };
+            if (window.requestIdleCallback) window.requestIdleCallback(step, { timeout: 500 });
+            else setTimeout(() => step({ timeRemaining: () => 20 }), 100);
         } catch (e) {}
     }
 
@@ -3600,19 +3749,68 @@ class GitHubCopilotChatReader {
         }
         const msgs = Array.from(container.querySelectorAll('.json-message'));
         console.debug('hydrateAllJsonMessages: hydrating', msgs.length, 'messages for chat', chat && chat.id);
-        for (let i = 0; i < msgs.length; i++) {
-            try {
-                const el = msgs[i];
-                const idx = Number(el.dataset && el.dataset.msgIndex);
-                if (!Number.isNaN(idx)) {
-                    await this._forceHydrateJsonMessage(chat, idx, el);
-                }
-            } catch (e) { console.debug('hydrateAllJsonMessages: hydrate failed for index', i, e); }
+
+        // First pass: quick bulk hydration without awaiting paints to avoid freezing.
+        const BULK_CHUNK = 12;
+        for (let i = 0; i < msgs.length; i += BULK_CHUNK) {
+            const end = Math.min(i + BULK_CHUNK, msgs.length);
+            for (let j = i; j < end; j++) {
+                try {
+                    const el = msgs[j];
+                    const idx = Number(el.dataset && el.dataset.msgIndex);
+                    if (!Number.isNaN(idx)) {
+                        this._forceHydrateJsonMessageQuick(chat, idx, el);
+                    }
+                } catch (e) { console.debug('hydrateAllJsonMessages: quick hydrate failed for index', j, e); }
+            }
+            // Yield so browser can process input/paint intermittently
+            await new Promise(r => setTimeout(r, 0));
         }
+        // Post-hydration verification: ensure the <pre> elements are actually painted and contain text.
         try {
+            const isGoodPre = (pre) => {
+                try {
+                    if (!pre) return false;
+                    const txt = (pre.textContent || '').trim();
+                    if (!txt || txt.length < 6) return false;
+                    if ((pre.clientHeight || 0) > 0) return true;
+                    const r = pre.getBoundingClientRect();
+                    return !!(r && r.height && r.height > 0);
+                } catch (e) { return false; }
+            };
+
+            let attempts = 0;
+            const maxAttempts = 20;
+            let allGood = false;
+            while (attempts < maxAttempts) {
+                const preEls = msgs.map(m => (m.querySelector && m.querySelector('pre')) || null);
+                const goodCount = preEls.reduce((acc, p) => acc + (isGoodPre(p) ? 1 : 0), 0);
+                if (goodCount === msgs.length) { allGood = true; break; }
+
+                // Try to nudge missing ones: re-run forceHydrate for any not-hydrated or small
+                for (let k = 0; k < msgs.length; k++) {
+                    try {
+                        const m = msgs[k];
+                        const p = m.querySelector && m.querySelector('pre');
+                        const hydratedFlag = m.dataset && m.dataset.hydrated === '1';
+                        if (!hydratedFlag || !isGoodPre(p)) {
+                            const idx = Number(m.dataset && m.dataset.msgIndex);
+                            if (!Number.isNaN(idx)) await this._forceHydrateJsonMessage(chat, idx, m);
+                            try { if (p && p.getBoundingClientRect) p.getBoundingClientRect(); } catch (e) {}
+                        }
+                    } catch (e) {}
+                }
+
+                // wait a couple frames for paint and yield
+                await this._afterNextPaint();
+                await new Promise(r => setTimeout(r, 30));
+                attempts++;
+                if (attempts === 1 || attempts % 5 === 0) console.debug('hydrateAllJsonMessages: verification attempt', attempts, 'goodCount=', goodCount, 'of', msgs.length);
+            }
+
             const hydratedCount = msgs.filter(m => m.dataset && m.dataset.hydrated === '1').length;
-            console.debug('hydrateAllJsonMessages: hydratedCount=', hydratedCount, 'of', msgs.length);
-        } catch (e) {}
+            console.debug('hydrateAllJsonMessages: hydratedCount=', hydratedCount, 'of', msgs.length, 'verified=', allGood, 'attempts=', attempts);
+        } catch (e) { console.debug('hydrateAllJsonMessages: post-verification failed', e); }
     }
 
     // Locate the exact text node and local offsets for a JSON match (uses absolute `match.start`).
