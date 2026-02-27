@@ -265,6 +265,10 @@
         min-height: 1.2em;
         white-space: pre-wrap;
     }
+
+    /* Collapse json message content by default to avoid huge scrollHeight growth. */
+    .json-message .json-message-content { display: none; }
+    .json-message.expanded .json-message-content { display: block; }
     .json-message.highlighted {
         box-shadow: 0 0 0 3px rgba(255,215,0,0.07) inset;
         outline: 2px solid rgba(255,215,0,0.12);
@@ -689,9 +693,9 @@
         width: 100%;
         max-width: 100%;
         box-sizing: border-box;
-        /* Skip rendering for off-screen messages to reduce scroll paint cost */
+        /* Huge win in Chromium/Electron: let browser skip offscreen layout/paint */
         content-visibility: auto;
-        contain-intrinsic-size: auto 200px;
+        contain-intrinsic-size: 1px 140px; /* estimated intrinsic size to avoid jumpiness */
     }
 
     .message-header {

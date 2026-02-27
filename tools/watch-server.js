@@ -63,13 +63,17 @@ const app = express();
 app.use(express.json());
 app.use(cors());
 
-// Keep a map of JSON files (relative path -> file obj) to allow incremental updates
+// Keep a map of JSON files (relative path -> file metadata) to allow incremental updates
+// We intentionally do NOT store full file contents here to avoid high memory usage.
 let filesMap = new Map();
-// Map of relative path -> last seen content hash to avoid rebroadcasting unchanged files
-let lastHashes = new Map();
+// Map of relative path -> metadata fingerprint (mtime:size) to detect changes without reading full content
+let lastMeta = new Map();
+
+// Small cache to temporarily quarantine files that repeatedly fail validation/read
+const failureTimestamps = new Map();
 
 async function scanDir(dir) {
-  // Only collect .json files to limit memory use
+  // Only collect .json file metadata to limit memory use
   const results = [];
 
   async function walk(currentDir) {
@@ -81,9 +85,10 @@ async function scanDir(dir) {
       } else if (entry.isFile()) {
         if (!entry.name.toLowerCase().endsWith('.json')) continue;
         try {
-          const content = await fs.readFile(full, 'utf8');
+          const stat = await fs.stat(full).catch(() => null);
+          if (!stat) continue;
           const rel = path.relative(rootDir, full).split(path.sep).join('/');
-          results.push({ webkitRelativePath: rel, name: entry.name, content });
+          results.push({ webkitRelativePath: rel, name: entry.name, fullPath: full, size: stat.size || 0, mtimeMs: stat.mtimeMs || 0 });
         } catch (e) {
           // ignore unreadable files
         }
@@ -98,16 +103,17 @@ async function scanDir(dir) {
 async function refreshFiles() {
   try {
     const list = await scanDir(rootDir);
+    // Store only metadata in filesMap
     filesMap = new Map(list.map(f => [f.webkitRelativePath, f]));
     info(`Scanned ${list.length} JSON files under ${rootDir}`);
     try {
-      // initialize lastHashes from current content
+      // initialize lastMeta from current stat info (mtime:size)
       for (const f of list) {
         try {
-          const h = crypto.createHash('sha1').update(String(f.content || '')).digest('hex');
-          lastHashes.set(f.webkitRelativePath, h);
+          const key = `${f.mtimeMs || 0}:${f.size || 0}`;
+          lastMeta.set(f.webkitRelativePath, key);
         } catch (e) {
-          // ignore hashing errors
+          // ignore
         }
       }
     } catch (e) {}
@@ -121,34 +127,59 @@ function relFromFull(full) {
   return rel;
 }
 
+// --- Helper: Validate chatSession JSON file ---
+async function isValidChatSession(fullPath) {
+  try {
+    const txt = await fs.readFile(fullPath, 'utf8');
+    if (!txt) return false;
+    const data = JSON.parse(txt);
+    // Accept several plausible chat shapes to avoid false negatives across versions
+    if (Array.isArray(data.requests) && data.requests.length > 0) return true;
+    if (Array.isArray(data.messages) && data.messages.length > 0) return true;
+    if (Array.isArray(data.conversation) && data.conversation.length > 0) return true;
+    // Some files may have 'entries' or 'items' arrays
+    if (Array.isArray(data.entries) && data.entries.length > 0) return true;
+    if (Array.isArray(data.items) && data.items.length > 0) return true;
+    // Fallback: consider non-empty objects with some text fields as valid
+    if (typeof data === 'object' && data !== null) {
+      const keys = Object.keys(data);
+      for (const k of keys) {
+        try {
+          const v = data[k];
+          if (typeof v === 'string' && v.trim()) return true;
+          if (Array.isArray(v) && v.length > 0) return true;
+        } catch (e) {}
+      }
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function addOrUpdateFile(full) {
   try {
     if (!full.toLowerCase().endsWith('.json')) return;
     const stat = await fs.stat(full).catch(() => null);
     if (!stat || !stat.isFile()) return;
-    const content = await fs.readFile(full, 'utf8').catch(() => null);
-    if (content === null) return;
     const rel = relFromFull(full);
-    if (rel.startsWith('..')) return; // outside root
-    // Compute hash and skip update if content unchanged since last seen
-    try {
-      const h = crypto.createHash('sha1').update(String(content)).digest('hex');
-      const prev = lastHashes.get(rel);
-      if (prev && prev === h) {
-        // content unchanged - no update
-        try { console.info('Unchanged file, skipping update:', rel); } catch (e) {}
-        return false;
-      }
-      lastHashes.set(rel, h);
-    } catch (e) {
-      // if hashing fails, fall back to updating
+    if (rel.startsWith('..')) return;
+
+    const metaKey = `${stat.mtimeMs || 0}:${stat.size || 0}`;
+    const prev = lastMeta.get(rel);
+    if (prev && prev === metaKey) {
+      try { console.info('Unchanged file (by stat), skipping update:', rel); } catch (e) {}
+      return false;
     }
 
-    const fileObj = { webkitRelativePath: rel, name: path.basename(full), content };
+    
+
+    lastMeta.set(rel, metaKey);
+    const fileObj = { webkitRelativePath: rel, name: path.basename(full), fullPath: full, size: stat.size || 0, mtimeMs: stat.mtimeMs || 0 };
     filesMap.set(rel, fileObj);
     return true;
   } catch (e) {
-    // ignore
+    return false;
   }
 }
 
@@ -157,6 +188,7 @@ function removeFile(full) {
     const rel = relFromFull(full);
     if (rel.startsWith('..')) return;
     filesMap.delete(rel);
+    try { lastMeta.delete(rel); } catch (e) {}
   } catch (e) {
     // ignore
   }
@@ -187,6 +219,9 @@ async function startWatcher(dir) {
   const notify = async (event, p) => {
     log(`FS event: ${event} -> ${p}`);
     try {
+      // Ignore directory-level events entirely; they often produce empty/noisy broadcasts
+      if (event === 'addDir' || event === 'unlinkDir') return;
+
       const rel = relFromFull(p);
       if (event === 'add' || event === 'change') {
         const changed = await addOrUpdateFile(p);
@@ -199,7 +234,6 @@ async function startWatcher(dir) {
       }
 
       // Schedule a debounced broadcast for any pending changes so clients receive all new/updated files.
-      // This intentionally removes the previous restriction to specific subpaths so no new chats are missed.
       try {
         if (pendingTimer) clearTimeout(pendingTimer);
         pendingTimer = setTimeout(() => {
@@ -207,6 +241,10 @@ async function startWatcher(dir) {
             const paths = Array.from(pendingChanges);
             pendingChanges.clear();
             pendingTimer = null;
+
+            // Only broadcast when there are actual changed paths
+            if (!paths.length) return;
+
             try { console.info('Broadcasting changed paths:', paths.length, paths.slice(0, 20)); } catch (e) {}
             broadcast({ type: 'changed', paths });
           } catch (e) {
@@ -224,8 +262,7 @@ async function startWatcher(dir) {
     .on('add', p => notify('add', p))
     .on('change', p => notify('change', p))
     .on('unlink', p => notify('unlink', p))
-    .on('addDir', p => notify('addDir', p))
-    .on('unlinkDir', p => notify('unlinkDir', p));
+    ;
   info('Watcher started for', dir);
 }
 
@@ -252,19 +289,145 @@ app.get('/workspace-files', async (req, res) => {
         paths = String(raw).split(',').map(s => s.trim()).filter(Boolean);
       }
 
+      // Allow callers to control caps for this selective fetch
+      const limitRaw = (typeof req.query.limit !== 'undefined') ? Math.max(1, Number(req.query.limit)) : 1000;
+      const maxFileSizeRaw = (typeof req.query.maxFileSize !== 'undefined' && isFinite(Number(req.query.maxFileSize))) ? Number(req.query.maxFileSize) : 5 * 1024 * 1024;
+      const maxTotalBytesRaw = (typeof req.query.maxTotalBytes !== 'undefined' && isFinite(Number(req.query.maxTotalBytes))) ? Number(req.query.maxTotalBytes) : 50 * 1024 * 1024;
+
       // Normalize paths (they are relative paths as used in filesMap keys)
       const normalized = paths.map(p => p.split(path.sep).join('/'));
-      const list = normalized.map(p => filesMap.get(p)).filter(Boolean);
-      try { console.debug('/workspace-files returning', list.length, 'items for paths'); } catch (e) {}
-      return res.json(list);
+
+      // IMPORTANT: iterate over *requested paths*, not just ones we can currently read,
+      // and always return one record per requested path.
+      // This prevents clients from treating transient read/parse failures as deletions.
+      const requested = normalized.map(rel => ({ rel, meta: filesMap.get(rel) || null }));
+
+      const out = [];
+      let total = 0;
+
+      for (const { rel, meta: f } of requested) {
+        try {
+          // If the server no longer knows this path, report it explicitly (deletion/tombstone)
+          if (!f) {
+            out.push({
+              webkitRelativePath: rel,
+              name: path.posix.basename(rel),
+              content: null,
+              deleted: true
+            });
+            if (out.length >= limitRaw) break;
+            continue;
+          }
+
+          if (!f.webkitRelativePath) continue;
+
+          const size = Number(f.size || 0);
+
+          // If the file is too large, don't omit it—return a placeholder instead.
+          if (size > maxFileSizeRaw) {
+            out.push({
+              webkitRelativePath: f.webkitRelativePath,
+              name: f.name,
+              content: null,
+              skipped: true,
+              error: 'too-large'
+            });
+            if (out.length >= limitRaw) break;
+            continue;
+          }
+
+          if (maxTotalBytesRaw !== Infinity && total + size > maxTotalBytesRaw) {
+            out.push({
+              webkitRelativePath: f.webkitRelativePath,
+              name: f.name,
+              content: null,
+              skipped: true,
+              error: 'max-total-bytes'
+            });
+            if (out.length >= limitRaw) break;
+            continue;
+          }
+
+          const full = f.fullPath || path.join(rootDir, f.webkitRelativePath);
+
+          let content = null;
+          try {
+            content = await fs.readFile(full, 'utf8');
+          } catch (e) {
+            failureTimestamps.set(f.webkitRelativePath, Date.now());
+            out.push({
+              webkitRelativePath: f.webkitRelativePath,
+              name: f.name,
+              content: null,
+              unavailable: true,
+              error: 'read-failed'
+            });
+            if (out.length >= limitRaw) break;
+            continue;
+          }
+
+          // If this is a chatSessions file, validate JSON shape.
+          if (f.webkitRelativePath.includes('chatSessions')) {
+            try {
+              const parsed = JSON.parse(content || '{}');
+              const ok =
+                (Array.isArray(parsed.requests) && parsed.requests.length > 0) ||
+                (Array.isArray(parsed.messages) && parsed.messages.length > 0) ||
+                (Array.isArray(parsed.conversation) && parsed.conversation.length > 0) ||
+                (Array.isArray(parsed.entries) && parsed.entries.length > 0) ||
+                (Array.isArray(parsed.items) && parsed.items.length > 0);
+
+              if (!ok) {
+                failureTimestamps.set(f.webkitRelativePath, Date.now());
+                out.push({
+                  webkitRelativePath: f.webkitRelativePath,
+                  name: f.name,
+                  content: null,
+                  unavailable: true,
+                  error: 'shape-mismatch'
+                });
+                if (out.length >= limitRaw) break;
+                continue;
+              }
+            } catch (e) {
+              failureTimestamps.set(f.webkitRelativePath, Date.now());
+              out.push({
+                webkitRelativePath: f.webkitRelativePath,
+                name: f.name,
+                content: null,
+                unavailable: true,
+                error: 'parse-failed'
+              });
+              if (out.length >= limitRaw) break;
+              continue;
+            }
+          }
+
+          out.push({ webkitRelativePath: f.webkitRelativePath, name: f.name, content });
+          total += size;
+
+          if (out.length >= limitRaw) break;
+        } catch (e) {
+          // If anything unexpected happens, return a placeholder instead of omitting
+          out.push({
+            webkitRelativePath: (f && f.webkitRelativePath) ? f.webkitRelativePath : rel,
+            name: (f && f.name) ? f.name : path.posix.basename(rel),
+            content: null,
+            unavailable: true,
+            error: 'server-exception'
+          });
+          if (out.length >= limitRaw) break;
+        }
+      }
+
+      return res.json(out);
     }
 
-    // No explicit `paths` requested — return a bounded list.
-    // Raise the defaults so full fetches aren’t truncated for very large workspaces.
-    // You can still override via query params: ?limit=...&maxFileSize=...&maxTotalBytes=...
-    const limit = (typeof req.query.limit !== 'undefined') ? Math.max(1, Number(req.query.limit)) : 1000000;
-    const maxFileSize = (typeof req.query.maxFileSize !== 'undefined' && isFinite(Number(req.query.maxFileSize))) ? Number(req.query.maxFileSize) : 200 * 1024 * 1024; // 200 MB per file
-    const maxTotalBytes = (typeof req.query.maxTotalBytes !== 'undefined' && isFinite(Number(req.query.maxTotalBytes))) ? Number(req.query.maxTotalBytes) : Infinity; // no total-byte cap by default
+    // No explicit `paths` requested — return a bounded list of metadata.
+    // Defaults are strict to avoid returning huge payloads. Override via query params.
+    const limit = (typeof req.query.limit !== 'undefined') ? Math.max(1, Number(req.query.limit)) : 1000;
+    const maxFileSize = (typeof req.query.maxFileSize !== 'undefined' && isFinite(Number(req.query.maxFileSize))) ? Number(req.query.maxFileSize) : 5 * 1024 * 1024; // 5 MB per file
+    const maxTotalBytes = (typeof req.query.maxTotalBytes !== 'undefined' && isFinite(Number(req.query.maxTotalBytes))) ? Number(req.query.maxTotalBytes) : 100 * 1024 * 1024; // 100 MB total by default
     // Default to returning JSON files (keep prior behavior of returning all .json)
     const filterRegex = req.query.filter || '\\.json$';
     // Build a RegExp from a string like '/pattern/flags' or a plain pattern
@@ -292,14 +455,13 @@ app.get('/workspace-files', async (req, res) => {
       try {
         if (!f || !f.webkitRelativePath) continue;
         if (!re.test(f.webkitRelativePath)) continue;
-        // guard per-file size (based on content length)
-        const size = Buffer.byteLength(String(f.content || ''), 'utf8');
+        // guard per-file size (based on stat size)
+        const size = Number(f.size || 0);
         if (size > maxFileSize) continue;
         if (maxTotalBytes !== Infinity && total + size > maxTotalBytes) break;
-        // skip obvious binary-looking files
-        if (String(f.content || '').indexOf('\u0000') !== -1) continue;
 
-        out.push(f);
+        // Return metadata only to avoid sending file contents
+        out.push({ webkitRelativePath: f.webkitRelativePath, name: f.name, size, mtimeMs: f.mtimeMs || 0, filePath: f.fullPath || '' });
         total += size;
         if (out.length >= limit) break;
       } catch (e) {
@@ -309,9 +471,349 @@ app.get('/workspace-files', async (req, res) => {
     }
 
     try { console.debug('/workspace-files returning bounded list count=', out.length, 'totalBytes=', total); } catch (e) {}
-    return res.json(out);
+
+    // Read file contents on demand for the bounded set so clients receive usable file objects.
+    const results = [];
+    for (const item of out) {
+      try {
+        const full = item.filePath || path.join(rootDir, item.webkitRelativePath || '');
+        let content = null;
+        try { content = await fs.readFile(full, 'utf8'); } catch (e) { content = null; }
+        // NOTE: Do not schema-validate chatSessions here; formats vary across VS Code/Copilot versions.
+        // Return the raw JSON content and let the client decide how to interpret it.
+        results.push({ webkitRelativePath: item.webkitRelativePath, name: item.name, size: item.size, mtimeMs: item.mtimeMs || 0, filePath: item.filePath || '', content });
+      } catch (e) {
+        // skip problematic file
+        continue;
+      }
+    }
+
+    return res.json(results);
   } catch (e) {
     res.status(500).json({ error: String(e) });
+  }
+});
+
+// Helper utilities for summary extraction
+function _workspaceHashFromRel(rel) {
+  const parts = String(rel || '').split('/');
+  return parts.find(p => p.length === 32 && /^[a-f0-9]+$/i.test(p)) || '';
+}
+
+function _chatEditingSessionIdFromRel(rel) {
+  const parts = String(rel || '').split('/');
+  const idx = parts.indexOf('chatEditingSessions');
+  return (idx !== -1 && parts[idx + 1]) ? parts[idx + 1] : '';
+}
+
+function _pickTitleFromObj(data) {
+  try {
+    return (
+      data.title || data.name || data.subject || data.sessionTitle || data.chatTitle ||
+      (data.metadata && (data.metadata.title || data.metadata.name)) ||
+      data.customTitle ||
+      ''
+    );
+  } catch (e) { return ''; }
+}
+
+function _pickTimestampFromObj(data) {
+  try {
+    const reqs = Array.isArray(data.requests) ? data.requests : [];
+    const r0 = reqs.length ? reqs[0] : null; // prefer FIRST request with timestamp
+    return (
+      (r0 && (r0.timestamp || r0.createdAt)) ||
+      data.createdAt || data.updatedAt ||
+      (data.metadata && (data.metadata.createdAt || data.metadata.updatedAt)) ||
+      ''
+    );
+  } catch (e) { return ''; }
+}
+
+// Parse various timestamp shapes into epoch ms, with sensible fallbacks
+function toMs(ts, fallbackMs = 0) {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  const s = String(ts || '').trim();
+  if (!s) return fallbackMs;
+  if (/^\d{13}$/.test(s)) return Number(s); // epoch ms
+  if (/^\d{10}$/.test(s)) return Number(s) * 1000; // epoch seconds
+  const d = Date.parse(s);
+  return Number.isFinite(d) ? d : fallbackMs;
+}
+
+// Reads file if needed, but NEVER returns null (never drops a chat from the list)
+async function getChatSummary(fileObj, opts = {}) {
+  const maxReadBytes = Number(opts.maxReadBytes || 0); // 0 = no cap
+  const storedTitle = String(opts.storedTitle || '');
+  const workspaceName = String(opts.workspaceName || '');
+
+  const id = String(fileObj.name || '').replace(/\.json$/i, '');
+  const filePath = fileObj.webkitRelativePath || '';
+  const workspaceHash = _workspaceHashFromRel(filePath);
+  const folderName = workspaceHash || 'Unknown';
+
+  let title = storedTitle.trim();
+  let timestamp = '';
+  let status = 'ok';
+  let error = '';
+
+  // If we still need info, try reading/parsing
+  if (!title || !timestamp) {
+    const full = fileObj.fullPath || path.join(rootDir, filePath);
+    try {
+      let txt = '';
+      if (maxReadBytes > 0) {
+        const buf = await fs.readFile(full);
+        txt = buf.slice(0, maxReadBytes).toString('utf8');
+      } else {
+        txt = await fs.readFile(full, 'utf8');
+      }
+
+      const data = JSON.parse(txt || '{}');
+
+      if (!title) {
+        title = String(_pickTitleFromObj(data) || '').trim();
+        if (!title && Array.isArray(data.requests) && data.requests.length) {
+          const first = data.requests.find(r => r?.message?.role === 'user' || r?.role === 'user' || r?.message?.text) || data.requests[0];
+          const msg = first?.message?.text || first?.message?.content || first?.text || first?.content || '';
+          if (typeof msg === 'string' && msg.trim()) title = msg.split('\n')[0].slice(0, 120);
+        }
+      }
+
+      if (!timestamp) timestamp = String(_pickTimestampFromObj(data) || '').trim();
+    } catch (e) {
+      status = 'read/parse-failed';
+      error = String(e && e.message ? e.message : e);
+    }
+  }
+
+  // last-resort fallbacks (never blank)
+  if (!title) title = 'Untitled';
+  // Compute ms using robust parser (handles numeric epoch strings)
+  const ms = toMs(timestamp, Number(fileObj.mtimeMs || 0));
+  timestamp = ms ? new Date(ms).toISOString() : '';
+
+  return {
+    id,
+    title,
+    timestamp,
+    timestampMs: Number(ms || Number(fileObj.mtimeMs || 0)),
+    workspace: workspaceName,
+    workspaceHash,
+    folderName,
+    filePath,
+    mtimeMs: Number(fileObj.mtimeMs || 0),
+    size: Number(fileObj.size || 0),
+    status,
+    error
+  };
+}
+
+// Return lightweight summaries for all chatSessions/*.json files
+app.get('/workspace-chat-summaries', async (req, res) => {
+  try {
+    const limit = (typeof req.query.limit !== 'undefined') ? Math.max(1, Number(req.query.limit)) : 5000;
+    const maxFileSize = (typeof req.query.maxFileSize !== 'undefined' && isFinite(Number(req.query.maxFileSize)))
+      ? Number(req.query.maxFileSize)
+      : 50 * 1024 * 1024; // allow big chats in list (we won't drop them)
+
+    const debugMode = String(req.query.debug || '').toLowerCase() === '1';
+
+    // Build workspaceHash -> nice name map from workspace.json
+    const workspaceMap = new Map();
+    for (const f of filesMap.values()) {
+      try {
+        if (!f?.webkitRelativePath || f.name !== 'workspace.json') continue;
+        const full = f.fullPath || path.join(rootDir, f.webkitRelativePath);
+        const txt = await fs.readFile(full, 'utf8').catch(() => null);
+        if (!txt) continue;
+        const data = JSON.parse(txt);
+        const hash = _workspaceHashFromRel(f.webkitRelativePath);
+        if (!hash) continue;
+
+        let name = '';
+        if (data.folder && typeof data.folder === 'string') {
+          const folderPath = data.folder;
+          if (folderPath.startsWith('file://')) {
+            const url = new URL(folderPath);
+            name = decodeURIComponent(url.pathname).split('/').filter(Boolean).pop() || '';
+          } else {
+            name = folderPath.split('/').pop() || folderPath.split('\\').pop() || '';
+          }
+        } else if (data.workspace && typeof data.workspace === 'string') {
+          const wp = data.workspace;
+          if (wp.startsWith('file://')) {
+            const url = new URL(wp);
+            const fileName = decodeURIComponent(url.pathname).split('/').pop() || '';
+            name = fileName.replace(/\.code-workspace$/i, '');
+          } else {
+            const fileName = wp.split('/').pop() || wp.split('\\').pop() || '';
+            name = fileName.replace(/\.code-workspace$/i, '');
+          }
+        }
+
+        if (!name) name = 'Unknown Project';
+        workspaceMap.set(hash, name);
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    // Build chatId -> stored title map from chatEditingSessions/*/state.json
+    const titleMap = new Map();
+    for (const f of filesMap.values()) {
+      try {
+        const rel = f?.webkitRelativePath || '';
+        if (!rel.includes('chatEditingSessions') || !rel.endsWith('/state.json')) continue;
+
+        const sessId = _chatEditingSessionIdFromRel(rel);
+        if (!sessId) continue;
+
+        const full = f.fullPath || path.join(rootDir, rel);
+        const txt = await fs.readFile(full, 'utf8').catch(() => null);
+        if (!txt) continue;
+        const data = JSON.parse(txt);
+
+        const t = String(_pickTitleFromObj(data) || '').trim();
+        if (t) titleMap.set(sessId, t);
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    // Collect chatSessions candidates (do not drop by bytes; sort newest by mtime)
+    const candidates = Array.from(filesMap.values())
+      .filter(f => {
+        if (!f?.webkitRelativePath || !f?.name) return false;
+        if (!f.webkitRelativePath.includes('chatSessions')) return false;
+        return /^[a-f0-9-]+\.json$/i.test(f.name);
+      })
+      .sort((a, b) => Number(b.mtimeMs || 0) - Number(a.mtimeMs || 0));
+
+    const stats = {
+      candidates: candidates.length,
+      returned: 0,
+      tooLarge: 0,
+      parseFailed: 0,
+      ok: 0
+    };
+
+    const summaries = [];
+    for (const f of candidates) {
+      if (summaries.length >= limit) break;
+
+      const wsHash = _workspaceHashFromRel(f.webkitRelativePath);
+      const wsName = workspaceMap.get(wsHash) || '';
+
+      const id = String(f.name).replace(/\.json$/i, '');
+      const storedTitle = titleMap.get(id) || '';
+
+      if (Number(f.size || 0) > maxFileSize) stats.tooLarge++;
+
+      const s = await getChatSummary(f, { storedTitle, workspaceName: wsName });
+      if (s.status === 'ok') stats.ok++;
+      else stats.parseFailed++;
+
+      summaries.push(s);
+    }
+
+    stats.returned = summaries.length;
+
+    if (debugMode) return res.json({ summaries, stats });
+
+    return res.json(summaries);
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
+  }
+});
+
+// Return full chat data for a single chat id (file name without .json)
+app.get('/workspace-chat/:id', async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!id) return res.status(400).json({ error: 'Missing id' });
+    let file = null;
+    for (const f of filesMap.values()) {
+      try {
+        if (!f || !f.name || !f.webkitRelativePath) continue;
+        if (!f.webkitRelativePath.includes('chatSessions')) continue;
+        if (String(f.name).replace(/\.json$/i, '') === id) { file = f; break; }
+      } catch (e) {}
+    }
+    if (!file) return res.status(404).json({ error: 'Chat not found' });
+    const fullPath = file.fullPath || path.join(rootDir, file.webkitRelativePath || '');
+    let content = '';
+    try {
+      content = await fs.readFile(fullPath, 'utf8');
+    } catch (e) {
+      return res.status(500).json({ error: 'Failed to read chat file' });
+    }
+
+    // Serve raw JSON text to avoid server-side double-parse/stringify for large files.
+    try {
+      res.type('application/json').send(content);
+    } catch (e) {
+      return res.status(500).json({ error: 'Failed to send chat content' });
+    }
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
+  }
+});
+
+// Search chats by text (scans files on demand; bounded by limits)
+app.get('/search-chats', async (req, res) => {
+  try {
+    const qRaw = String(req.query.q || '').trim();
+    const q = qRaw.toLowerCase();
+    if (!q) return res.json([]);
+    const limit = Math.max(1, Number(req.query.limit || 100));
+    const maxFileSize = (typeof req.query.maxFileSize !== 'undefined' && isFinite(Number(req.query.maxFileSize))) ? Number(req.query.maxFileSize) : 5 * 1024 * 1024; // 5MB
+    const searchMessagesOnly = String(req.query.messages || '').toLowerCase() === 'true';
+
+    const matches = [];
+    for (const f of filesMap.values()) {
+      try {
+        if (!f || !f.webkitRelativePath) continue;
+        if (!f.webkitRelativePath.includes('chatSessions')) continue;
+        if (!f.name || !f.name.match(/^[a-f0-9-]+\.json$/i)) continue;
+        const size = Number(f.size || 0);
+        if (size > maxFileSize) continue;
+
+        const full = f.fullPath || path.join(rootDir, f.webkitRelativePath);
+        let content = null;
+        try { content = await fs.readFile(full, 'utf8'); } catch (e) { continue; }
+
+        if (!content) continue;
+        const low = content.toLowerCase();
+        let matched = false;
+        let title = '';
+        if (!searchMessagesOnly && low.includes(q)) matched = true;
+        try {
+          const data = JSON.parse(content || '{}');
+          title = data.title || data.name || '';
+          if (!matched && Array.isArray(data.requests)) {
+            for (const r of data.requests) {
+              try {
+                const txt = ((r && (r.message && (r.message.content || r.message.text))) || r.text || '') + '';
+                if (txt && txt.toLowerCase().includes(q)) { matched = true; break; }
+              } catch (e) {}
+            }
+          }
+        } catch (e) {
+          // ignore JSON parse failures for search
+        }
+
+        if (matched) {
+          matches.push({ id: String(f.name).replace(/\.json$/i, ''), name: f.name, webkitRelativePath: f.webkitRelativePath, title: String(title || '').slice(0,200) });
+          if (matches.length >= limit) break;
+        }
+      } catch (e) {
+        continue;
+      }
+    }
+    return res.json(matches);
+  } catch (e) {
+    return res.status(500).json({ error: String(e) });
   }
 });
 
