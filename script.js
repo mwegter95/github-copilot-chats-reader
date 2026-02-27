@@ -4241,12 +4241,31 @@ class GitHubCopilotChatReader {
         const out = [];
         const base = norm(snippet);
         if (base) out.push(base);
+        
+        // Add JSON-escaped variant (handles emoji as unicode escapes like \uD83D\uDD27)
         try {
             const jsonEsc = norm(JSON.stringify(String(snippet)).slice(1, -1));
-            if (jsonEsc) out.push(jsonEsc);
+            if (jsonEsc && jsonEsc !== base) out.push(jsonEsc);
         } catch (e) {}
-        if (base) out.push(norm(base.replace(/\\/g, '\\\\').replace(/"/g, '\\"')));
-        if (/^[+\-@]/.test(base)) out.push(norm(base.replace(/^[+\-@ ]+/, '')));
+        
+        // Add manually double-escaped variant
+        if (base) {
+            const manualEsc = norm(base.replace(/\\/g, '\\\\').replace(/"/g, '\\"'));
+            if (manualEsc !== base) out.push(manualEsc);
+        }
+        
+        // Strip leading diff markers (+, -, @)
+        if (/^[+\-@]/.test(base)) {
+            const stripped = norm(base.replace(/^[+\-@ ]+/, ''));
+            if (stripped) out.push(stripped);
+        }
+        
+        // Handle emoji: extract text after emoji characters
+        if (/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u.test(base)) {
+            const afterEmoji = norm(base.replace(/^[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\s]+/u, ''));
+            if (afterEmoji && afterEmoji.length >= 4) out.push(afterEmoji);
+        }
+        
         return Array.from(new Set(out)).filter(s => s && s.length >= 2).slice(0, 20);
     }
 
