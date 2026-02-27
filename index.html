@@ -72,10 +72,13 @@
                 </div>
                 <input type="file" id="fileInput" webkitdirectory directory multiple style="display: none;">
                 <button id="loadRealChatsBtn">Select Workspace Storage Folder</button>
-                <div class="workspace-path">
-                    <small>~/Library/Application Support/Code/User/workspaceStorage/</small>
+                <button id="toggleStorageInfo" class="chevron-toggle" style="display: none;">▼</button>
+                <div id="storageInfoSection" class="collapsible-section">
+                    <div class="workspace-path">
+                        <small>~/Library/Application Support/Code/User/workspaceStorage/</small>
+                    </div>
+                    <div class="file-info" id="fileInfo"></div>
                 </div>
-                <div class="file-info" id="fileInfo"></div>
                 
                 <div class="stats">
                     <span id="chatCount">0 chats found</span>
@@ -85,6 +88,9 @@
                     <!-- Chat items will be populated here -->
                 </div>
             </div>
+
+            <!-- Resize handle -->
+            <div class="resize-handle" id="panelResizeHandle"></div>
 
             <!-- Right panel: Chat viewer -->
             <div class="chat-viewer-panel">

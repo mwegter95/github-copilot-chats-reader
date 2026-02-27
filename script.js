@@ -539,6 +539,40 @@ class GitHubCopilotChatReader {
         return false;
     }
 
+    initPanelResize() {
+        const handle = document.getElementById('panelResizeHandle');
+        const leftPanel = document.querySelector('.chat-list-panel');
+        if (!handle || !leftPanel) return;
+
+        let isResizing = false;
+        let startX = 0;
+        let startWidth = 0;
+
+        handle.addEventListener('mousedown', (e) => {
+            isResizing = true;
+            startX = e.clientX;
+            startWidth = leftPanel.offsetWidth;
+            document.body.style.cursor = 'col-resize';
+            document.body.style.userSelect = 'none';
+            e.preventDefault();
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (!isResizing) return;
+            const delta = e.clientX - startX;
+            const newWidth = Math.max(200, Math.min(600, startWidth + delta));
+            leftPanel.style.width = `${newWidth}px`;
+        });
+
+        document.addEventListener('mouseup', () => {
+            if (isResizing) {
+                isResizing = false;
+                document.body.style.cursor = '';
+                document.body.style.userSelect = '';
+            }
+        });
+    }
+
     bindEvents() {
         document.getElementById('loadRealChatsBtn').addEventListener('click', () => this.loadRealChats());
         document.getElementById('fileInput').addEventListener('change', (e) => this.handleFiles(e.target.files));
@@ -677,6 +711,10 @@ class GitHubCopilotChatReader {
                 }
             } catch (e) {}
         } catch (e) {}
+        
+        // Panel resize handle
+        this.initPanelResize();
+        
         // Preferences modal controls will handle log-level toggles
         // Preferences modal
         const prefsBtn = document.getElementById('prefsBtn');

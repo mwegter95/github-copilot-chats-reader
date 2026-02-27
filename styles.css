@@ -203,10 +203,29 @@
 
     .chat-list-panel {
         width: 350px;
+        min-width: 200px;
+        max-width: 600px;
         background-color: #252526;
         border-right: 1px solid #3e3e42;
         display: flex;
         flex-direction: column;
+    }
+
+    /* Resize handle between panels */
+    .resize-handle {
+        width: 4px;
+        background-color: #3e3e42;
+        cursor: col-resize;
+        position: relative;
+        flex-shrink: 0;
+    }
+
+    .resize-handle:hover {
+        background-color: #0e639c;
+    }
+
+    .resize-handle:active {
+        background-color: #1177bb;
     }
 
     .chat-viewer-panel {
