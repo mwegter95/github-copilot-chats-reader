@@ -549,13 +549,12 @@ class GitHubCopilotChatReader {
             if (!document.getElementById('globalSearchBtn')) {
                 const btn = document.createElement('button');
                 btn.id = 'globalSearchBtn';
-                btn.textContent = 'Enter';
-                btn.title = 'Run search (Enter)';
+                btn.textContent = 'Search';
+                btn.title = 'Search all chats (Enter)';
 
                 const spinWrap = document.createElement('span');
                 spinWrap.id = 'globalSearchSpinner';
                 spinWrap.style.display = 'none';
-                spinWrap.style.marginLeft = '8px';
                 spinWrap.innerHTML = `<span class="spinner"></span>`;
 
                 globalInput.insertAdjacentElement('afterend', btn);

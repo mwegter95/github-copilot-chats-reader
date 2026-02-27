@@ -106,7 +106,8 @@
 
     /* Global search button (in chat list panel) */
     #globalSearchBtn {
-        padding: 0.35rem 0.75rem;
+        width: 70px;
+        padding: 0.5rem 0.5rem;
         font-size: 0.85rem;
         background-color: #0e639c;
         color: #ffffff;
@@ -115,7 +116,7 @@
         cursor: pointer;
         white-space: nowrap;
         flex-shrink: 0;
-        margin-left: 0.5rem;
+        margin: 0;
     }
     
     #globalSearchBtn:hover {
@@ -330,18 +331,27 @@
         padding: 1rem;
         border-bottom: 1px solid #3e3e42;
         display: flex;
-        align-items: center; /* Align items on the same row */
-        gap: 0.5rem; /* Add spacing between the buttons and the search box */
+        flex-direction: row;
+        align-items: center;
+        gap: 0.5rem;
+    }
+
+    .search-input-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex: 1;
     }
 
     .search-section input {
-        width: 100%;
+        flex: 1;
+        min-width: 100px;
         padding: 0.5rem;
         background-color: #3c3c3c;
         border: 1px solid #555555;
         border-radius: 4px;
         color: #cccccc;
-        margin-bottom: 0.5rem;
+        margin: 0;
     }
 
     .search-section button {
@@ -358,9 +368,19 @@
 
     .search-mode-toggle {
         display: flex;
-        gap: 0.5rem; /* Add space between buttons */
-        background: none; /* Make container invisible */
-        border: none; /* Remove border */
+        gap: 0.25rem;
+        background: none;
+        border: none;
+        flex-shrink: 0;
+    }
+
+    .search-mode-toggle.vertical {
+        flex-direction: column;
+    }
+
+    .search-mode-toggle.small .mode-btn {
+        padding: 0.2rem 0.4rem;
+        font-size: 0.7rem;
     }
 
     .mode-btn {
@@ -372,6 +392,7 @@
         cursor: pointer;
         font-size: 0.75rem;
         transition: all 0.2s;
+        white-space: nowrap;
     }
 
     .mode-btn:hover {
