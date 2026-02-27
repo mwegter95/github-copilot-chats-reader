@@ -63,12 +63,17 @@ class GitHubCopilotChatReader {
         this._chatHtmlCache = new Map();
         this._chatClickHooked = false;
         this._suspendJsonBackgroundHydration = false;
+        this._jsonSnippetCache = new Map(); // key: `${chatId}:${msgIndex}` -> json string
+        this._jsonSearchToken = 0;
+        this._globalSearchHits = new Map(); // chatId -> { count, preview }
+        this._globalSearchToken = 0;
+        this._chatTextCache = new Map(); // chatId -> big string
 
         // --- Init ---
         this.init();
     }
 
-    searchJson(q, isRegex = false) {
+    async searchJson(q, isRegex = false) {
         try {
             const container = document.getElementById('jsonMessagesContainer');
             if (!container) return;
@@ -103,200 +108,76 @@ class GitHubCopilotChatReader {
             this._jsonSearchMatchesFull = []; // full logical match list
             this._jsonSearchIndex = -1;
 
-            // Build regex safely — never block on invalid input
-            let re = null;
-            if (isRegex) {
-                try {
-                    let pattern = q;
-                    let flags = 'gi';
-                    const m = pattern.match(/^\(\?([a-z]+)\)/i);
-                    if (m) {
-                        const allowed = (m[1] || '').toLowerCase().replace(/[^gimsuy]/g, '');
-                        pattern = pattern.slice(m[0].length);
-                        flags = Array.from(new Set((flags + allowed).split(''))).join('');
-                    }
-                    re = new RegExp(pattern, flags);
-                } catch (e) { return; }
-            } else {
-                const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                try { re = new RegExp(esc, 'gi'); } catch (e) { return; }
-            }
-            if (!re) return;
+            // New approach: compute match offsets in the exact JSON string we render into <pre>
+            const chat = this.selectedChat;
+            if (!chat) return;
 
-            const MAX_JSON_HIGHLIGHTS = 400;
-            let createdHighlights = 0;
+            // ensure shells exist
+            try { await this.renderJsonPaneMessages(chat); } catch (e) {}
 
-            // First, scan the lightweight per-message source text (no DOM hydration needed)
-            const msgEls = Array.from(container.querySelectorAll('.json-message'));
-            const matchIdxs = new Set();
-            for (const el of msgEls) {
-                try {
-                    const src = el.dataset.sourceText || '';
-                    if (!src) continue;
-                    re.lastIndex = 0;
-                    let m;
-                    while ((m = re.exec(src)) !== null) {
-                        this._jsonSearchMatchesFull.push({ msgEl: el, msgIndex: Number(el.dataset.msgIndex || -1), text: m[0], start: m.index, length: m[0].length });
-                        matchIdxs.add(Number(el.dataset.msgIndex || -1));
-                        if (m.index === re.lastIndex) re.lastIndex++;
-                        if (this._jsonSearchMatchesFull.length >= MAX_JSON_HIGHLIGHTS) break;
-                    }
-                } catch (e) {}
-                if (this._jsonSearchMatchesFull.length >= MAX_JSON_HIGHLIGHTS) break;
-            }
+            const token = ++this._jsonSearchToken;
 
-            // Hydrate only the messages that had matches (plus a small window)
+            this._jsonSearchMatchesFull = [];
+            this._jsonSearchMatches = [];
+            this._jsonSearchIndex = -1;
+
+            const MAX = 4000;
+
+            // Build regex safe copy
+            let patternRe = null;
             try {
-                for (const idx of Array.from(matchIdxs)) {
-                    if (typeof idx === 'number' && !Number.isNaN(idx)) {
-                        // fire-and-forget hydration; highlights will materialize when hydration completes
-                        this.hydrateJsonWindow(this.selectedChat, idx, 2).catch(e => console.debug('searchJson: hydrateJsonWindow failed', e));
-                    }
-                }
-            } catch (e) { console.debug('searchJson: hydrateJsonWindow loop failed', e); }
+                if (isRegex) patternRe = new RegExp(q, 'gi');
+                else patternRe = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+            } catch (e) { return; }
 
-            // Now materialize DOM highlights only for hydrated messages
-            for (const el of msgEls) {
+            for (let msgIndex = 0; msgIndex < chat.messages.length; msgIndex++) {
+                if (token !== this._jsonSearchToken) return;
                 try {
-                    if (!(el.dataset && el.dataset.hydrated === '1')) continue;
-                    const pre = el.querySelector && el.querySelector('pre') ? el.querySelector('pre') : el;
-                    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT, null, false);
-                    let node;
-                    let nodeOffset = 0;
-                    let foundAny = false;
-                    while ((node = walker.nextNode())) {
-                        try {
-                            const text = node.nodeValue || '';
-                            if (!text) { nodeOffset += text.length; continue; }
-                            re.lastIndex = 0;
-                            let hit = false;
-                            let lastIndex = 0;
-                            const frag = document.createDocumentFragment();
-                            let m;
-                            while ((m = re.exec(text)) !== null) {
-                                hit = true;
-                                // record logical match
-                                this._jsonSearchMatchesFull.push({ msgEl: el, node, text: m[0], start: nodeOffset + m.index, length: m[0].length });
-                                if (createdHighlights < MAX_JSON_HIGHLIGHTS) {
-                                    if (m.index > lastIndex) frag.appendChild(document.createTextNode(text.slice(lastIndex, m.index)));
-                                    const mark = document.createElement('span');
-                                    mark.className = 'json-search-highlight';
-                                    mark.textContent = m[0];
-                                    try { mark.dataset.li = String(this._jsonSearchMatchesFull.length - 1); } catch (e) {}
-                                    frag.appendChild(mark);
-                                    this._jsonSearchMatches.push(mark);
-                                    createdHighlights++;
-                                    lastIndex = m.index + m[0].length;
-                                }
-                                if (m.index === re.lastIndex) re.lastIndex++;
-                            }
-                            if (!hit) { nodeOffset += text.length; continue; }
-                            if (createdHighlights > 0 && frag.childNodes.length > 0) {
-                                if (lastIndex < text.length) frag.appendChild(document.createTextNode(text.slice(lastIndex)));
-                                try { node.parentNode.replaceChild(frag, node); } catch (e) {}
-                            }
-                            foundAny = true;
-                            nodeOffset += text.length;
-                        } catch (e) { nodeOffset += (node.nodeValue || '').length; }
-                    }
-                    if (foundAny) el.classList.add('search-hit');
-                } catch (e) {}
-            }
-
-            const totalMatches = (this._jsonSearchMatchesFull && this._jsonSearchMatchesFull.length) || (this._jsonSearchMatches && this._jsonSearchMatches.length) || 0;
-            if (totalMatches > 0) {
-                console.debug('searchJson: totalMatches=', totalMatches);
-                this._jsonSearchIndex = 0;
-                const firstDom = this._jsonSearchMatches[0];
-                try {
-                    if (firstDom) {
-                        try { if (!firstDom.dataset.li) firstDom.dataset.li = '0'; } catch (e) {}
-                        try { firstDom.classList.add('current'); } catch (e) {}
-                        const containerScroll = document.getElementById('jsonMessagesContainer');
-                        if (containerScroll) this.scrollToMiddle(containerScroll, firstDom);
-                        else try { firstDom.scrollIntoView({ block: 'center' }); } catch (e) {}
-                    } else {
-                        const firstLogical = this._jsonSearchMatchesFull[0];
-                        if (firstLogical && firstLogical.msgEl) {
-                            const containerScroll = document.getElementById('jsonMessagesContainer');
-                            if (containerScroll) this.scrollToMiddle(containerScroll, firstLogical.msgEl);
-                            else try { firstLogical.msgEl.scrollIntoView({ block: 'center' }); } catch (e) {}
-                        }
+                    const txt = this._getJsonSnippetString(chat, msgIndex);
+                    if (!txt) continue;
+                    const flags = patternRe.flags.includes('g') ? patternRe.flags : (patternRe.flags + 'g');
+                    const rr = new RegExp(patternRe.source, flags);
+                    let m;
+                    while ((m = rr.exec(txt)) !== null) {
+                        this._jsonSearchMatchesFull.push({ msgIndex, start: m.index, length: m[0].length, text: m[0] });
+                        if (m.index === rr.lastIndex) rr.lastIndex++;
+                        if (this._jsonSearchMatchesFull.length >= MAX) break;
                     }
                 } catch (e) {}
-                const counter = document.getElementById('jsonSearchCounter'); if (counter) counter.textContent = `1 of ${totalMatches}`;
-                const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = `1 of ${totalMatches}`;
+                if (this._jsonSearchMatchesFull.length >= MAX) break;
             }
+
+            const total = this._jsonSearchMatchesFull.length;
+            if (!total) {
+                const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = 'No results';
+                return;
+            }
+
+            this._jsonSearchIndex = 0;
+            try { await this._gotoJsonSearchResult(0, 'searchJson-first'); } catch (e) {}
+            const counter = document.getElementById('jsonSearchCounter'); if (counter) counter.textContent = `1 of ${total}`;
+            const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = `1 of ${total}`;
         } catch (e) { console.error('searchJson failed', e); }
     }
 
     async goToNextJsonResult() {
-        try {
-            const full = (this._jsonSearchMatchesFull && this._jsonSearchMatchesFull.length) ? this._jsonSearchMatchesFull : (this._jsonSearchMatches || []);
-            if (!full || full.length === 0) return;
-            // advance index within logical full list
-            this._jsonSearchIndex = (this._jsonSearchIndex + 1) % full.length;
-            const match = full[this._jsonSearchIndex];
-            // clear previous dom currents
-            try { (this._jsonSearchMatches || []).forEach(s => s.classList.remove('current')); } catch (e) {}
-            try { this._clearTransientJsonHighlight(); } catch (e) {}
-
-            // Clear existing JSON currents/transients and materialize the exact offset-based span for this logical match.
-            try {
-                const container = document.getElementById('jsonMessagesContainer');
-                try { this._clearAllCurrentSearchSpans(container); } catch (e) {}
-
-                // Obtain or create a stable anchor for this JSON match
-                let anchor = null;
-                try { anchor = this._getJsonDomAnchor(match, full, this._jsonSearchIndex); } catch (e) { anchor = null; }
-                if (!anchor) {
-                    try { anchor = this._ensureTransientJsonHighlight(match); } catch (e) { anchor = null; }
-                }
-                if (!anchor && match && match.msgEl) anchor = match.msgEl;
-
-                if (!anchor) return;
-                try { anchor.classList.add('current'); } catch (e) {}
-
-                // Wait for paint to ensure bounding rects are valid
-                try { await this._afterNextPaint(); } catch (e) {}
-                try { this.scrollToMiddle(container, anchor); } catch (e) {}
-            } catch (e) {}
-
-            const total = (this._jsonSearchMatchesFull && this._jsonSearchMatchesFull.length) || (this._jsonSearchMatches && this._jsonSearchMatches.length) || 0;
-            const counter = document.getElementById('jsonSearchCounter'); if (counter) counter.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
-            const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
-        } catch (e) {}
+        const full = this._jsonSearchMatchesFull || [];
+        if (!full.length) return;
+        this._jsonSearchIndex = (this._jsonSearchIndex + 1) % full.length;
+        await this._gotoJsonSearchResult(this._jsonSearchIndex, 'next');
+        const total = full.length;
+        const counter = document.getElementById('jsonSearchCounter'); if (counter) counter.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
+        const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
     }
 
     async goToPreviousJsonResult() {
-        try {
-            const full = (this._jsonSearchMatchesFull && this._jsonSearchMatchesFull.length) ? this._jsonSearchMatchesFull : (this._jsonSearchMatches || []);
-            if (!full || full.length === 0) return;
-            this._jsonSearchIndex = (this._jsonSearchIndex - 1 + full.length) % full.length;
-            const match = full[this._jsonSearchIndex];
-            try { (this._jsonSearchMatches || []).forEach(s => s.classList.remove('current')); } catch (e) {}
-            try { this._clearTransientJsonHighlight(); } catch (e) {}
-
-            try {
-                const container = document.getElementById('jsonMessagesContainer');
-                try { this._clearAllCurrentSearchSpans(container); } catch (e) {}
-
-                let anchor = null;
-                try { anchor = this._getJsonDomAnchor(match, full, this._jsonSearchIndex); } catch (e) { anchor = null; }
-                if (!anchor) {
-                    try { anchor = this._ensureTransientJsonHighlight(match); } catch (e) { anchor = null; }
-                }
-                if (!anchor && match && match.msgEl) anchor = match.msgEl;
-                if (!anchor) return;
-                try { anchor.classList.add('current'); } catch (e) {}
-                try { await this._afterNextPaint(); } catch (e) {}
-                try { this.scrollToMiddle(container, anchor); } catch (e) {}
-            } catch (e) {}
-
-            const total = (this._jsonSearchMatchesFull && this._jsonSearchMatchesFull.length) || (this._jsonSearchMatches && this._jsonSearchMatches.length) || 0;
-            const counter = document.getElementById('jsonSearchCounter'); if (counter) counter.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
-            const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
-        } catch (e) {}
+        const full = this._jsonSearchMatchesFull || [];
+        if (!full.length) return;
+        this._jsonSearchIndex = (this._jsonSearchIndex - 1 + full.length) % full.length;
+        await this._gotoJsonSearchResult(this._jsonSearchIndex, 'prev');
+        const total = full.length;
+        const counter = document.getElementById('jsonSearchCounter'); if (counter) counter.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
+        const info = document.getElementById('jsonSearchResults'); if (info) info.textContent = `${this._jsonSearchIndex + 1} of ${total}`;
     }
 
     clearJsonSearch(keepInput = false) {
@@ -304,9 +185,9 @@ class GitHubCopilotChatReader {
             const container = document.getElementById('jsonMessagesContainer');
             if (!container) return;
             container.querySelectorAll('.json-message.search-hit').forEach(el => el.classList.remove('search-hit','current'));
-            // restore any modified pre content by resetting innerHTML to escaped textContent
+            // restore any modified pre content by resetting to plain text (do not remove/replace spans directly)
             container.querySelectorAll('pre').forEach(pre => {
-                try { pre.innerHTML = this.escapeHtml(pre.textContent || ''); } catch (e) {}
+                try { pre.textContent = pre.textContent || ''; } catch (e) {}
             });
             this._jsonSearchMatches = [];
             this._jsonSearchMatchesFull = [];
@@ -661,7 +542,35 @@ class GitHubCopilotChatReader {
     bindEvents() {
         document.getElementById('loadRealChatsBtn').addEventListener('click', () => this.loadRealChats());
         document.getElementById('fileInput').addEventListener('change', (e) => this.handleFiles(e.target.files));
-        document.getElementById('searchInput').addEventListener('input', (e) => this.filterChats(e.target.value));
+        
+        const globalInput = document.getElementById('searchInput');
+        if (globalInput) {
+            // create button + spinner (once)
+            if (!document.getElementById('globalSearchBtn')) {
+                const btn = document.createElement('button');
+                btn.id = 'globalSearchBtn';
+                btn.textContent = 'Enter';
+                btn.title = 'Run search (Enter)';
+
+                const spinWrap = document.createElement('span');
+                spinWrap.id = 'globalSearchSpinner';
+                spinWrap.style.display = 'none';
+                spinWrap.style.marginLeft = '8px';
+                spinWrap.innerHTML = `<span class="spinner"></span>`;
+
+                globalInput.insertAdjacentElement('afterend', btn);
+                btn.insertAdjacentElement('afterend', spinWrap);
+
+                btn.addEventListener('click', () => this.performGlobalSearch(globalInput.value));
+            }
+
+            globalInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    this.performGlobalSearch(globalInput.value);
+                }
+            });
+        }
         
         // Dedicated chat search events (debounced to avoid lag on every keystroke)
         let _chatSearchDebounce = null;
@@ -2239,20 +2148,37 @@ class GitHubCopilotChatReader {
         // Bind click handler ONCE (don’t reassign per render)
         if (!this._chatClickHooked) {
             this._chatClickHooked = true;
-            chatContent.addEventListener('click', (e) => {
+            chatContent.addEventListener('click', async (e) => {
                 try {
                     let el = e.target;
                     while (el && !el.classList?.contains('message')) el = el.parentElement;
                     if (!el) return;
+
                     const idx = Number(el.dataset.msgIndex);
                     if (!Number.isFinite(idx)) return;
-                    this._lastChatClick = { x: e.clientX, y: e.clientY, msgIndex: idx };
-                    // Only perform click-to-scroll when JSON pane is already open
-                    if (this.showJsonPane) {
-                        try { this._lastChatClick = this._lastChatClick || { x: e.clientX, y: e.clientY, msgIndex: idx }; } catch (ee) { this._lastChatClick = { x: e.clientX, y: e.clientY, msgIndex: idx }; }
-                        try { this.showJsonForMessage(idx); } catch (err) {}
+
+                    const snippet = this._extractSnippetFromClickEvent(e, el);
+                    this._lastChatClick = {
+                        ts: Date.now(),
+                        msgIndex: idx,
+                        snippet,
+                        targetTag: e.target?.tagName || null,
+                        targetClass: e.target?.className || null
+                    };
+
+                    this._trace('ui:chatClick', { idx, snippet });
+
+                    // Make click-to-JSON truly 1-click reliable:
+                    if (!this.showJsonPane) {
+                        this._trace('ui:chatClick:openJsonPane', { idx });
+                        try { this.openJsonPane(); } catch (ee) {}
+                        try { await this._afterNextPaint(); } catch (ee) {}
                     }
-                } catch (err) {}
+
+                    await this.showJsonForMessage(idx);
+                } catch (err) {
+                    console.error('[ui] chat click handler failed', err);
+                }
             });
         }
 
@@ -2262,6 +2188,11 @@ class GitHubCopilotChatReader {
         if (this._renderedChatId !== chat.id) {
             this._renderedChatId = chat.id;
             this._renderedChatMsgCount = 0;
+            
+            // IMPORTANT: reset observer so the new chat's shells get observed/hydrated
+            try { this._chatObserver?.disconnect(); } catch (e) {}
+            this._chatObserver = null;
+            
             chatContent.innerHTML = '';
 
             const frag = document.createDocumentFragment();
@@ -2365,35 +2296,42 @@ class GitHubCopilotChatReader {
     }
 
     _ensureChatObserver() {
-        if (this._chatObserver) return;
-
         const root = document.getElementById('chatContent');
         if (!root) return;
 
-        this._chatObserver = new IntersectionObserver((entries) => {
-            const chat = this.selectedChat;
-            if (!chat) return;
+        if (!this._chatObserver) {
+            this._chatObserver = new IntersectionObserver((entries) => {
+                const chat = this.selectedChat;
+                if (!chat) return;
 
-            for (const ent of entries) {
-                if (!ent.isIntersecting) continue;
+                for (const ent of entries) {
+                    if (!ent.isIntersecting) continue;
 
-                const el = ent.target;
-                const chatId = el.dataset.chatId;
-                if (chatId !== chat.id) continue; // ignore stale
+                    const el = ent.target;
+                    const chatId = el.dataset.chatId;
+                    if (chatId !== chat.id) continue;
 
-                const idx = Number(el.dataset.msgIndex);
-                if (!Number.isFinite(idx)) continue;
+                    const idx = Number(el.dataset.msgIndex);
+                    if (!Number.isFinite(idx)) continue;
 
-                this._hydrateMessageIfNeeded(chat, idx, el);
-            }
-        }, {
-            root,
-            rootMargin: '800px 0px',
-            threshold: 0.01
-        });
+                    try { this._trace?.('chat:hydrate:visible', { chatId, idx }); } catch (e) {}
+                    this._hydrateMessageIfNeeded(chat, idx, el);
+                }
+            }, { root, rootMargin: '800px 0px', threshold: 0.01 });
 
-        // Observe existing shells
-        root.querySelectorAll('.message').forEach(el => this._chatObserver.observe(el));
+            try { this._trace?.('chat:observer:created', { root: 'chatContent' }); } catch (e) {}
+        }
+
+        // NEW: observe any shells that were appended after the observer was created
+        const toObserve = root.querySelectorAll('.message:not([data-observed="1"])');
+        for (const el of toObserve) {
+            try {
+                el.dataset.observed = '1';
+                this._chatObserver.observe(el);
+            } catch (e) {}
+        }
+
+        try { this._trace?.('chat:observer:observeBatch', { count: toObserve.length }); } catch (e) {}
     }
 
     _hydrateMessageIfNeeded(chat, idx, msgEl) {
@@ -2657,8 +2595,7 @@ class GitHubCopilotChatReader {
 
             let jsonSnippet = '';
             try {
-                const displayJson = this.pruneNoise(snippetForJson || {});
-                jsonSnippet = JSON.stringify(displayJson, null, 2);
+                jsonSnippet = this._getJsonSnippetString(chat, msgIndex);
             } catch (e) { try { jsonSnippet = String(snippetForJson); } catch (e2) { jsonSnippet = ''; } }
 
             const full = document.createElement('div');
@@ -2809,15 +2746,22 @@ class GitHubCopilotChatReader {
                 if (!chat) return;
                 const container = document.getElementById('jsonMessagesContainer');
                 if (!container) return;
-                // Start scroll monitor automatically for this highlight operation
+
+                // Grab the clicked snippet IMMEDIATELY (captured at event time) before any hydration
+                const clickedSnippet = this._getClickedSnippetFromChat(chatMsgIndex);
+                this._trace('jsonHighlight:start', { chatMsgIndex, clickedSnippet });
+
+                // Start scroll monitor for diagnostics
                 try { this._startScrollMonitor(container, 9000, 'highlightJsonMessageForChatIndex'); } catch (e) {}
+
                 // Hydrate a small window around the target message to ensure it's present
-                try { await this.hydrateJsonWindow(chat, chatMsgIndex, 2); } catch (e) { console.debug('highlightJsonMessageForChatIndex: hydrateJsonWindow failed', e); }
+                try { await this.hydrateJsonWindow(chat, chatMsgIndex, 2); } catch (e) { 
+                    this._trace('jsonHighlight:hydrateJsonWindow:failed', { e: e && (e.stack || e.message || e) }); 
+                }
 
                 // Ensure the newly-inserted <pre> nodes are painted and text nodes are normalized
-                try {
-                    await this._afterNextPaint();
-                } catch (e) {}
+                try { await this._afterNextPaint(); } catch (e) {}
+
                 try {
                     const maybeEl = container.querySelector(`.json-message[data-msg-index="${chatMsgIndex}"]`);
                     if (maybeEl) {
@@ -2831,7 +2775,10 @@ class GitHubCopilotChatReader {
                 } catch (e) {}
 
                 const el = container.querySelector(`.json-message[data-msg-index="${chatMsgIndex}"]`);
-                if (!el) return;
+                if (!el) {
+                    this._trace('jsonHighlight:noMessageEl', { chatMsgIndex });
+                    return;
+                }
 
                 // Remove previous highlights
                 try { container.querySelectorAll('.json-message.highlighted').forEach(p => p.classList.remove('highlighted')); } catch (e) {}
@@ -2845,137 +2792,201 @@ class GitHubCopilotChatReader {
 
                 const pre = el.querySelector('pre');
                 let marker = null;
-                // ensure clickedSnippet is available in this scope for later fallback checks
-                let clickedSnippet = null;
-                if (pre) {
-                    clickedSnippet = this._getClickedSnippetFromChat(chatMsgIndex);
-                    console.debug('highlightJson: clickedSnippet', clickedSnippet, 'for msg', chatMsgIndex);
-                    if (clickedSnippet) {
-                        const cleanRaw = (pre.textContent || '').replace(/\s+/g, ' ').trim();
-                        let foundPos = -1;
-                        let foundLen = 0;
-                        let snippetTried = null;
 
-                        // Try progressive windows
+                if (pre && clickedSnippet) {
+                    // NEW: Build all needle variants (raw snippet, JSON-escaped, diff-stripped, etc.)
+                    const needles = this._buildJsonNeedles(clickedSnippet);
+                    this._trace('jsonHighlight:needles', { clickedSnippet, needles: needles.length });
+
+                    const rawJson = this._getJsonSnippetString(chat, chatMsgIndex) || pre.textContent || '';
+                    const cleanJson = rawJson.replace(/\s+/g, ' ').trim();
+
+                    let foundPos = -1;
+                    let foundLen = 0;
+                    let foundNeedle = null;
+
+                    // Try each needle variant in order of preference
+                    for (let i = 0; i < needles.length; i++) {
+                        const n = needles[i];
+                        if (n.length < 2) continue;
+
+                        // Try progressive windows for each needle
                         const WINDOW_SIZES = [60, 40, 24, 12, 8];
-                        for (let w = 0; w < WINDOW_SIZES.length; ++w) {
-                            let snippet = clickedSnippet;
+                        for (let w = 0; w < WINDOW_SIZES.length; w++) {
+                            let snippet = n;
                             if (snippet.length > WINDOW_SIZES[w]) snippet = snippet.slice(0, WINDOW_SIZES[w]);
-                            const needle = snippet.replace(/\s+/g, ' ').trim();
-                            if (needle.length < 2) continue;
-                            foundPos = cleanRaw.indexOf(needle);
-                            if (foundPos !== -1) {
-                                foundLen = needle.length;
-                                snippetTried = needle;
-                                console.debug('highlightJson: found by window', WINDOW_SIZES[w], 'needle', needle, 'pos', foundPos);
+                            const normalized = snippet.replace(/\s+/g, ' ').trim();
+                            if (normalized.length < 2) continue;
+
+                            const pos = cleanJson.indexOf(normalized);
+                            if (pos !== -1) {
+                                foundPos = pos;
+                                foundLen = normalized.length;
+                                foundNeedle = normalized;
+                                this._trace('jsonHighlight:found', { 
+                                    needleIndex: i, 
+                                    window: WINDOW_SIZES[w], 
+                                    needle: foundNeedle, 
+                                    pos: foundPos 
+                                });
                                 break;
                             }
                         }
 
-                        // Fallback: substring shrinking
-                        if (foundPos === -1 && clickedSnippet.length > 4) {
-                            for (let l = clickedSnippet.length; l >= 4; l--) {
-                                const needle = clickedSnippet.slice(0, l).replace(/\s+/g, ' ').trim();
-                                if (needle.length < 2) continue;
-                                foundPos = cleanRaw.indexOf(needle);
-                                if (foundPos !== -1) {
-                                    foundLen = needle.length;
-                                    snippetTried = needle;
-                                    console.debug('highlightJson: found by shrinking, len', l, 'needle', needle, 'pos', foundPos);
+                        if (foundPos !== -1) break;
+
+                        // Fallback: substring shrinking for this needle
+                        if (n.length > 4) {
+                            for (let l = n.length; l >= 4; l--) {
+                                const shrunk = n.slice(0, l).replace(/\s+/g, ' ').trim();
+                                if (shrunk.length < 2) continue;
+                                const pos = cleanJson.indexOf(shrunk);
+                                if (pos !== -1) {
+                                    foundPos = pos;
+                                    foundLen = shrunk.length;
+                                    foundNeedle = shrunk;
+                                    this._trace('jsonHighlight:foundShrunk', { 
+                                        needleIndex: i, 
+                                        shrunkLen: l, 
+                                        needle: foundNeedle, 
+                                        pos: foundPos 
+                                    });
                                     break;
                                 }
                             }
                         }
 
-                                if (foundPos !== -1) {
-                                    const raw = pre.textContent || '';
-                                    const mapped = this._mapCleanToRawRange(raw, foundPos, foundLen);
-                                    const start = mapped.start || 0;
-                                    const length = mapped.length || foundLen;
-                                    console.debug('highlightJson: mapped to raw start', start, 'length', length, 'snippet', snippetTried);
+                        if (foundPos !== -1) break;
+                    }
 
-                                    // Suspend background hydration to avoid mid-scroll DOM churn
-                                    this._suspendJsonBackgroundHydration = true;
-                                    try {
-                                        // Expand only the target message so it contributes height
-                                        try { el.classList.add('expanded'); } catch (e) {}
+                    if (foundPos !== -1) {
+                        // Map clean (normalized) position back to raw JSON string offsets
+                        const mapped = this._mapCleanToRawRange(rawJson, foundPos, foundLen);
+                        const start = mapped.start || 0;
+                        const length = mapped.length || foundLen;
+                        this._trace('jsonHighlight:mapped', { foundPos, foundLen, start, length, foundNeedle });
 
-                                        // Ensure hydrated and painted
-                                        try { await this._forceHydrateJsonMessage(chat, chatMsgIndex, el); } catch (e) {}
-                                        await this._waitForStableScrollHeight(container, 120, 1500);
+                        // Suspend background hydration to avoid mid-scroll DOM churn
+                        this._suspendJsonBackgroundHydration = true;
+                        try {
+                            // Expand only the target message so it contributes height
+                            try { el.classList.add('expanded'); } catch (e) {}
 
-                                        // Two-pass settle: scroll based on Range rects which are stable across DOM splits
-                                        try { await this._scrollPreOffset(container, pre, start, length); } catch (e) { /* ignore */ }
-                                        await this._waitForStableScrollHeight(container, 80, 800);
-                                        try { await this._scrollPreOffset(container, pre, start, length); } catch (e) { /* ignore */ }
+                            // Ensure hydrated and painted
+                            try { await this._forceHydrateJsonMessage(chat, chatMsgIndex, el); } catch (e) {}
+                            await this._waitForStableScrollHeight(container, 120, 1500);
 
-                                        // Materialize a visual marker only AFTER scrolling to avoid affecting layout
-                                        try { marker = this._materializeSpanAt(pre, start, length, 'json-snippet-marker current'); } catch (e) {}
-                                        try { if (marker) marker.classList.add('json-clicked-snippet'); } catch (e) {}
-                                    } finally {
-                                        this._suspendJsonBackgroundHydration = false;
-                                    }
+                            // Two-pass settle: scroll based on Range rects which are stable across DOM splits
+                            try { await this._scrollPreOffset(container, pre, start, length); } catch (e) { /* ignore */ }
+                            await this._waitForStableScrollHeight(container, 80, 800);
+                            try { await this._scrollPreOffset(container, pre, start, length); } catch (e) { /* ignore */ }
 
-                                    // Post-scroll debugging: inspect the pre content to ensure the snippet is present
-                                    try {
-                                        const fullPre = pre.textContent || '';
-                                        const messageObj = (chat && chat.messages && chat.messages[chatMsgIndex]) ? chat.messages[chatMsgIndex] : null;
-                                        const messageId = messageObj && (messageObj.id || messageObj.messageId || messageObj._id) ? (messageObj.id || messageObj.messageId || messageObj._id) : 'n/a';
+                            // Materialize a visual marker only AFTER scrolling to avoid affecting layout
+                            try { marker = this._materializeSpanAt(pre, start, length, 'json-snippet-marker current'); } catch (e) {}
+                            try { if (marker) marker.classList.add('json-clicked-snippet'); } catch (e) {}
 
-                                        // First try a raw search in the pre text
-                                        const rawPos = snippetTried ? fullPre.indexOf(snippetTried) : -1;
-                                        if (rawPos !== -1) {
-                                            const preview = fullPre.slice(Math.max(0, rawPos - 120), rawPos + (snippetTried ? snippetTried.length : 40) + 120);
-                                            console.debug('postScrollCheck: rawMatch', { messageIndex: chatMsgIndex, messageId, rawPos, rawPreview: preview, preLength: fullPre.length });
-                                        } else {
-                                            const normFull = fullPre.replace(/\s+/g, ' ').trim();
-                                            const foundNormPos = snippetTried ? normFull.indexOf(snippetTried) : -1;
-                                            if (foundNormPos !== -1) {
-                                                const mapped2 = this._mapCleanToRawRange(fullPre, foundNormPos, snippetTried.length);
-                                                const rawStart = mapped2.start || 0;
-                                                const rawLen = mapped2.length || snippetTried.length || 0;
-                                                const preview = fullPre.slice(Math.max(0, rawStart - 120), rawStart + rawLen + 120);
-                                                console.debug('postScrollCheck: normMatchMapped', { messageIndex: chatMsgIndex, messageId, foundNormPos, rawStart, rawLen, preLength: fullPre.length, preview });
-                                            } else {
-                                                console.debug('postScrollCheck: noMatch', { messageIndex: chatMsgIndex, messageId, snippetTried, preLength: fullPre.length });
-                                            }
-                                        }
+                            this._trace('jsonHighlight:scrollDone', { 
+                                marker: !!marker, 
+                                containerScroll: container.scrollTop,
+                                elOffsetTop: el.offsetTop
+                            });
+                        } finally {
+                            this._suspendJsonBackgroundHydration = false;
+                        }
 
-                                        try {
-                                            const containerScroll = document.getElementById('jsonMessagesContainer');
-                                            const containerRect = containerScroll ? { scrollTop: containerScroll.scrollTop, clientH: containerScroll.clientHeight, scrollH: containerScroll.scrollHeight } : null;
-                                            const elRect = el ? { offsetTop: el.offsetTop, offsetHeight: el.offsetHeight } : null;
-                                            let markerTop = null;
-                                            try { if (marker) markerTop = (marker.getBoundingClientRect && marker.getBoundingClientRect().top) || null; } catch (e) { markerTop = null; }
-                                            let visiblePreview = null;
-                                            try {
-                                                const top = containerScroll ? containerScroll.scrollTop : 0;
-                                                const bottom = containerScroll ? (containerScroll.scrollTop + containerScroll.clientHeight) : 0;
-                                                const msgs = Array.from(container.querySelectorAll('.json-message'));
-                                                const visibleParts = [];
-                                                for (const m of msgs) {
-                                                    try {
-                                                        const mTop = m.offsetTop;
-                                                        const mBottom = mTop + (m.offsetHeight || 0);
-                                                        if ((mBottom >= top && mTop <= bottom)) {
-                                                            const p = m.querySelector && m.querySelector('pre') ? m.querySelector('pre').textContent || '' : m.textContent || '';
-                                                            if (p) visibleParts.push(p.replace(/\s+/g, ' ').slice(0, 400));
-                                                        }
-                                                    } catch (e) {}
-                                                    if (visibleParts.length >= 6) break;
-                                                }
-                                                if (visibleParts.length > 0) visiblePreview = visibleParts.join('\n---\n');
-                                            } catch (e) { visiblePreview = null; }
-                                            console.debug('postScrollCheck: layout', { containerRect, elRect, markerTop, visiblePreview });
-                                        } catch (e) { /* ignore */ }
-                                    } catch (e) { console.debug('postScrollCheck failed', e); }
+                        // Post-scroll verification: check if snippet is actually present in the rendered <pre>
+                        try {
+                            const fullPre = pre.textContent || '';
+                            const messageObj = (chat && chat.messages && chat.messages[chatMsgIndex]) ? chat.messages[chatMsgIndex] : null;
+                            const messageId = messageObj && (messageObj.id || messageObj.messageId || messageObj._id) ? (messageObj.id || messageObj.messageId || messageObj._id) : 'n/a';
+
+                            // First try a raw search in the pre text
+                            const rawPos = foundNeedle ? fullPre.indexOf(foundNeedle) : -1;
+                            if (rawPos !== -1) {
+                                const preview = fullPre.slice(Math.max(0, rawPos - 120), rawPos + (foundNeedle ? foundNeedle.length : 40) + 120);
+                                this._trace('jsonHighlight:verify:rawMatch', { 
+                                    messageIndex: chatMsgIndex, 
+                                    messageId, 
+                                    rawPos, 
+                                    rawPreview: preview, 
+                                    preLength: fullPre.length 
+                                });
+                            } else {
+                                const normFull = fullPre.replace(/\s+/g, ' ').trim();
+                                const foundNormPos = foundNeedle ? normFull.indexOf(foundNeedle) : -1;
+                                if (foundNormPos !== -1) {
+                                    const mapped2 = this._mapCleanToRawRange(fullPre, foundNormPos, foundNeedle.length);
+                                    const rawStart = mapped2.start || 0;
+                                    const rawLen = mapped2.length || foundNeedle.length || 0;
+                                    const preview = fullPre.slice(Math.max(0, rawStart - 120), rawStart + rawLen + 120);
+                                    this._trace('jsonHighlight:verify:normMatch', { 
+                                        messageIndex: chatMsgIndex, 
+                                        messageId, 
+                                        foundNormPos, 
+                                        rawStart, 
+                                        rawLen, 
+                                        preLength: fullPre.length, 
+                                        preview 
+                                    });
+                                } else {
+                                    this._trace('jsonHighlight:verify:noMatch', { 
+                                        messageIndex: chatMsgIndex, 
+                                        messageId, 
+                                        foundNeedle, 
+                                        preLength: fullPre.length 
+                                    });
                                 }
                             }
+
+                            // Capture viewport layout for diagnostics
+                            try {
+                                const containerScroll = document.getElementById('jsonMessagesContainer');
+                                const containerRect = containerScroll ? { 
+                                    scrollTop: containerScroll.scrollTop, 
+                                    clientH: containerScroll.clientHeight, 
+                                    scrollH: containerScroll.scrollHeight 
+                                } : null;
+                                const elRect = el ? { offsetTop: el.offsetTop, offsetHeight: el.offsetHeight } : null;
+                                let markerTop = null;
+                                try { if (marker) markerTop = (marker.getBoundingClientRect && marker.getBoundingClientRect().top) || null; } catch (e) { markerTop = null; }
+                                let visiblePreview = null;
+                                try {
+                                    const top = containerScroll ? containerScroll.scrollTop : 0;
+                                    const bottom = containerScroll ? (containerScroll.scrollTop + containerScroll.clientHeight) : 0;
+                                    const msgs = Array.from(container.querySelectorAll('.json-message'));
+                                    const visibleParts = [];
+                                    for (const m of msgs) {
+                                        try {
+                                            const mTop = m.offsetTop;
+                                            const mBottom = mTop + (m.offsetHeight || 0);
+                                            if ((mBottom >= top && mTop <= bottom)) {
+                                                const p = m.querySelector && m.querySelector('pre') ? m.querySelector('pre').textContent || '' : m.textContent || '';
+                                                if (p) visibleParts.push(p.replace(/\s+/g, ' ').slice(0, 400));
+                                            }
+                                        } catch (e) {}
+                                        if (visibleParts.length >= 6) break;
+                                    }
+                                    if (visibleParts.length > 0) visiblePreview = visibleParts.join('\n---\n');
+                                } catch (e) { visiblePreview = null; }
+                                this._trace('jsonHighlight:verify:layout', { containerRect, elRect, markerTop, visiblePreview });
+                            } catch (e) { /* ignore */ }
+                        } catch (e) { this._trace('jsonHighlight:verify:failed', { e: e && (e.stack || e.message || e) }); }
+                    } else {
+                        this._trace('jsonHighlight:noMatch', { 
+                            clickedSnippet, 
+                            needlesCount: needles.length, 
+                            jsonPreview: cleanJson.slice(0, 500) 
+                        });
+                    }
                 }
 
                 // Fallback: scroll the message box if no marker was created
                 if (!marker) {
-                    try { this.scrollToMiddle(container, el); } catch (e) { try { el.scrollIntoView({ block: 'center' }); } catch (ee) {} }
+                    this._trace('jsonHighlight:fallback:noMarker', { chatMsgIndex });
+                    try { this.scrollToMiddle(container, el); } catch (e) { 
+                        try { el.scrollIntoView({ block: 'center' }); } catch (ee) {} 
+                    }
+
                     // Post-check across all messages after a short wait to see if the clicked snippet exists somewhere
                     try { await new Promise(r => setTimeout(r, 2000)); } catch (e) {}
                     try {
@@ -2994,19 +3005,30 @@ class GitHubCopilotChatReader {
                                         const messageObj = (chat && chat.messages && chat.messages[mi]) ? chat.messages[mi] : null;
                                         const messageId = messageObj && (messageObj.id || messageObj.messageId || messageObj._id) ? (messageObj.id || messageObj.messageId || messageObj._id) : 'n/a';
                                         const preview = norm.slice(Math.max(0, pos - 40), pos + needle.length + 40);
-                                        console.debug('postScrollCheck: needle found in message', { msgIndex: mi, messageId, pos, preview });
+                                        this._trace('jsonHighlight:fallback:foundInMsg', { 
+                                            msgIndex: mi, 
+                                            messageId, 
+                                            pos, 
+                                            preview 
+                                        });
                                         foundAny = true;
                                         break;
                                     }
                                 } catch (e) { /* continue */ }
                             }
                             if (!foundAny) {
-                                console.debug('postScrollCheck: needle not found in any json-message', { needle, containerPreview: (container.textContent || '').slice(0,200) });
+                                this._trace('jsonHighlight:fallback:notFoundAnywhere', { 
+                                    needle, 
+                                    containerPreview: (container.textContent || '').slice(0, 200) 
+                                });
                             }
                         }
-                    } catch (e) { console.debug('postScrollCheck fallback failed', e); }
+                    } catch (e) { this._trace('jsonHighlight:fallback:checkFailed', { e: e && (e.stack || e.message || e) }); }
                 }
-            } catch (e) { console.error('highlightJsonMessageForChatIndex failed', e); }
+            } catch (e) { 
+                this._trace('jsonHighlight:topLevelError', { e: e && (e.stack || e.message || e) });
+                console.error('highlightJsonMessageForChatIndex failed', e); 
+            }
             finally {
                 try { this._stopScrollMonitor(); } catch (e) {}
             }
@@ -4016,8 +4038,7 @@ class GitHubCopilotChatReader {
             const escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
             let jsonSnippet = '';
             try {
-                const displayJson = this.pruneNoise(snippetForJson || {});
-                jsonSnippet = JSON.stringify(displayJson, null, 2);
+                jsonSnippet = this._getJsonSnippetString(chat, msgIndex);
             } catch (e) { try { jsonSnippet = String(snippetForJson); } catch (e2) { jsonSnippet = ''; } }
 
             const full = document.createElement('div');
@@ -4127,6 +4148,327 @@ class GitHubCopilotChatReader {
                 } catch (e) {}
             }
         } catch (e) {}
+    }
+
+    _getJsonSnippetString(chat, msgIndex) {
+        try {
+            if (!chat) return '';
+            const key = `${chat.id}:${msgIndex}`;
+            let s = this._jsonSnippetCache.get(key);
+            if (typeof s === 'string') return s;
+
+            const message = chat.messages[msgIndex];
+            if (!message) return '';
+            let snippetForJson = null;
+            if (chat.originalRequests && typeof message._requestIndex !== 'undefined') {
+                snippetForJson = chat.originalRequests[message._requestIndex] || null;
+            } else {
+                snippetForJson = { role: message.type, content: message.content };
+            }
+            const displayJson = this.pruneNoise(snippetForJson || {});
+            s = JSON.stringify(displayJson, null, 2);
+            try { this._jsonSnippetCache.set(key, s); } catch (e) {}
+            return s;
+        } catch (e) { return '';}    
+    }
+
+    _trace(topic, data = {}) {
+        try {
+            const entry = { ts: Date.now(), topic, ...data };
+            window.__copilotReaderTrace = window.__copilotReaderTrace || [];
+            window.__copilotReaderTrace.push(entry);
+            if (this.clientVerbose || this._debugScroll) console.debug('[trace]', entry);
+        } catch (e) {}
+    }
+
+    _extractSnippetFromClickEvent(ev, msgEl) {
+        try {
+            const diffLine = ev.target?.closest?.('.diff-line, .diff-added, .diff-removed, .diff-hunk, .edit-line, .edit-line-content');
+            if (diffLine) {
+                const t = (diffLine.innerText || diffLine.textContent || '').replace(/\s+/g, ' ').trim();
+                if (t.length >= 2) return t.slice(0, 240);
+            }
+
+            let range = null;
+            if (document.caretRangeFromPoint) {
+                range = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+            } else if (document.caretPositionFromPoint) {
+                const pos = document.caretPositionFromPoint(ev.clientX, ev.clientY);
+                if (pos) {
+                    range = document.createRange();
+                    range.setStart(pos.offsetNode, pos.offset);
+                    range.setEnd(pos.offsetNode, pos.offset);
+                }
+            }
+
+            if (range) {
+                const node = range.startContainer;
+                if (node && msgEl.contains(node) && node.nodeType === Node.TEXT_NODE) {
+                    const text = node.nodeValue || '';
+                    const idx = range.startOffset || 0;
+                    const WINDOW_SIZES = [60, 40, 24, 12, 8];
+                    for (const win of WINDOW_SIZES) {
+                        const start = Math.max(0, idx - Math.floor(win / 2));
+                        const snippet = text.slice(start, start + win).trim();
+                        if (snippet && snippet.replace(/\s/g, '').length >= 4) {
+                            return snippet.replace(/\s+/g, ' ').trim();
+                        }
+                    }
+                    const left = text.slice(0, idx).replace(/.*[\s\n]/, '');
+                    const right = text.slice(idx).replace(/[\s\n].*/, '');
+                    const word = (left + right).trim();
+                    if (word.length >= 2) return word;
+                }
+            }
+
+            const full = (msgEl.innerText || msgEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (full) return full.slice(0, 200);
+        } catch (e) {}
+        return null;
+    }
+
+    _getClickedSnippetFromChat(chatMsgIndex) {
+        try {
+            const click = this._lastChatClick;
+            if (!click || click.msgIndex !== chatMsgIndex) return null;
+            if (click.ts && (Date.now() - click.ts > 8000)) return null;
+            return click.snippet || null;
+        } catch (e) { return null; }
+    }
+
+    _buildJsonNeedles(snippet) {
+        const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+        const out = [];
+        const base = norm(snippet);
+        if (base) out.push(base);
+        try {
+            const jsonEsc = norm(JSON.stringify(String(snippet)).slice(1, -1));
+            if (jsonEsc) out.push(jsonEsc);
+        } catch (e) {}
+        if (base) out.push(norm(base.replace(/\\/g, '\\\\').replace(/"/g, '\\"')));
+        if (/^[+\-@]/.test(base)) out.push(norm(base.replace(/^[+\-@ ]+/, '')));
+        return Array.from(new Set(out)).filter(s => s && s.length >= 2).slice(0, 20);
+    }
+
+    _debugJsonViewport(tag, expectedMsgIndex, anchorEl) {
+        try {
+            const container = document.getElementById('jsonMessagesContainer');
+            if (!container) return;
+
+            const centerY = (container.scrollTop || 0) + (container.clientHeight / 2);
+            const msgs = Array.from(container.querySelectorAll('.json-message'));
+
+            let centerMsgIndex = null;
+            for (const m of msgs) {
+                const top = m.offsetTop;
+                const bottom = top + (m.offsetHeight || 0);
+                if (centerY >= top && centerY <= bottom) { centerMsgIndex = m.dataset.msgIndex; break; }
+            }
+
+            const top = container.scrollTop;
+            const bottom = top + container.clientHeight;
+            const visible = [];
+            for (const m of msgs) {
+                const mTop = m.offsetTop;
+                const mBottom = mTop + (m.offsetHeight || 0);
+                if (mBottom >= top && mTop <= bottom) {
+                    const pre = m.querySelector('pre');
+                    visible.push({ msgIndex: m.dataset.msgIndex, expanded: m.classList.contains('expanded'), highlighted: m.classList.contains('highlighted'), hasCurrent: !!m.querySelector('.json-search-current'), preview: (pre?.textContent || m.textContent || '').replace(/\s+/g, ' ').slice(0,180) });
+                }
+                if (visible.length >= 10) break;
+            }
+
+            const cRect = container.getBoundingClientRect();
+            const aRect = anchorEl?.getBoundingClientRect?.();
+            const anchorInfo = aRect ? { topInContainerPx: Math.round(aRect.top - cRect.top), h: Math.round(aRect.height) } : null;
+
+            const log = { tag, expectedMsgIndex: String(expectedMsgIndex), centerMsgIndex, scrollTop: container.scrollTop, clientH: container.clientHeight, scrollH: container.scrollHeight, anchorInfo, visible };
+            console.debug('json-viewport', log);
+            window.__jsonViewportLogs = window.__jsonViewportLogs || [];
+            window.__jsonViewportLogs.push(log);
+        } catch (e) {}
+    }
+
+    async _getChatTextForGlobalSearch(chatId) {
+        try {
+            const cached = this._chatTextCache.get(chatId);
+            if (typeof cached === 'string') return cached;
+
+            if (this.chatBodies && this.chatBodies[chatId] && Array.isArray(this.chatBodies[chatId].messages)) {
+                const txt = this.chatBodies[chatId].messages.map(m => String(m.content || '')).join('\n\n');
+                this._chatTextCache.set(chatId, txt);
+                return txt;
+            }
+
+            const res = await fetch(`http://localhost:3001/workspace-chat/${encodeURIComponent(chatId)}`);
+            if (!res.ok) return '';
+            const raw = await res.json();
+            const normalized = this.normalizeChatData(raw);
+            const summary = (this.chatSummaries || []).find(s => s.id === chatId) || {};
+            const fakeFile = { name: `${chatId}.json`, webkitRelativePath: summary.filePath || `${chatId}.json` };
+            const pathParts = String(fakeFile.webkitRelativePath).split('/');
+            const workspaceHash = pathParts.find(p => p.length === 32 && /^[a-f0-9]+$/i.test(p)) || null;
+            const storedTitle = summary.title && !/^untitled\b/i.test(summary.title.trim()) ? summary.title.trim() : null;
+            const parsed = this.parseChatSession(normalized, fakeFile, storedTitle, summary.workspace, workspaceHash);
+            if (!parsed || !Array.isArray(parsed.messages)) return '';
+            this.chatBodies ||= {};
+            this.chatBodies[chatId] = parsed;
+            const txt = parsed.messages.map(m => String(m.content || '')).join('\n\n');
+            this._chatTextCache.set(chatId, txt);
+            return txt;
+        } catch (e) { return ''; }
+    }
+
+    _countMatches(text, regex) {
+        try {
+            if (!text) return { count: 0, preview: '' };
+            const flags = regex.flags.includes('g') ? regex.flags : (regex.flags + 'g');
+            const re = new RegExp(regex.source, flags);
+            let m, count = 0;
+            let firstIdx = -1, firstLen = 0;
+            while ((m = re.exec(text)) !== null) {
+                if (count === 0) { firstIdx = m.index; firstLen = m[0].length; }
+                count++;
+                if (m.index === re.lastIndex) re.lastIndex++;
+                if (count > 5000) break;
+            }
+            const preview = firstIdx >= 0 ? text.slice(Math.max(0, firstIdx - 40), firstIdx + firstLen + 120).replace(/\s+/g, ' ') : '';
+            return { count, preview };
+        } catch (e) { return { count: 0, preview: '' }; }
+    }
+
+    async performGlobalSearch(term) {
+        const token = ++this._globalSearchToken;
+        try {
+            const sp = document.getElementById('globalSearchSpinner');
+            if (sp) sp.style.display = 'inline-block';
+            const btn = document.getElementById('globalSearchBtn');
+            if (btn) btn.disabled = true;
+        } catch (e) {}
+        
+        try {
+            const q = String(term || '').trim();
+            const base = (Array.isArray(this.chatSummaries) && this.chatSummaries.length) ? this.chatSummaries : (Array.isArray(this.chats) ? this.chats : []);
+            console.info('[globalSearch] start', { q, mode: this.searchMode, totalChats: base.length });
+            window.__globalSearchLogs = window.__globalSearchLogs || [];
+            window.__globalSearchLogs.push({ ts: Date.now(), phase: 'start', q, total: base.length });
+            if (!q) {
+                this._globalSearchHits = new Map();
+                this.filteredChats = [...base];
+                this.renderChatList();
+                this.updateChatCount();
+                console.info('[globalSearch] cleared');
+                return;
+            }
+            const regex = this.buildUserRegex(q, this.searchMode === 'regex' ? 'regex' : 'text');
+            if (!regex) { console.warn('[globalSearch] invalid regex'); return; }
+            const hits = new Map();
+            const CONCURRENCY = 4; let idx = 0; let scanned = 0;
+            const worker = async () => {
+                while (idx < base.length && token === this._globalSearchToken) {
+                    const my = idx++; const chatId = base[my].id;
+                    try {
+                        const text = await this._getChatTextForGlobalSearch(chatId);
+                        if (token !== this._globalSearchToken) return;
+                        const { count, preview } = this._countMatches(text || '', regex);
+                        scanned++;
+                        if (count > 0) hits.set(chatId, { count, preview });
+                        if (scanned % 25 === 0) console.info('[globalSearch] progress', { scanned, hits: hits.size });
+                    } catch (e) { scanned++; }
+                }
+            };
+            await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+            if (token !== this._globalSearchToken) { console.info('[globalSearch] canceled'); return; }
+            this._globalSearchHits = hits;
+            this.filteredChats = base.filter(c => hits.has(c.id));
+            this.renderChatList();
+            this.updateChatCount();
+            console.info('[globalSearch] done', { scanned, hits: hits.size });
+            window.__globalSearchLogs.push({ ts: Date.now(), phase: 'done', q, scanned, hits: hits.size });
+        } catch (e) { console.debug('performGlobalSearch failed', e); }
+        finally {
+            // Only hide if we are still the latest search
+            try {
+                if (token === this._globalSearchToken) {
+                    const sp = document.getElementById('globalSearchSpinner');
+                    if (sp) sp.style.display = 'none';
+                    const btn = document.getElementById('globalSearchBtn');
+                    if (btn) btn.disabled = false;
+                }
+            } catch (e) {}
+        }
+    }
+
+    async _gotoJsonSearchResult(i, reason = 'nav') {
+        try {
+            const chat = this.selectedChat;
+            const container = document.getElementById('jsonMessagesContainer');
+            if (!chat || !container) return;
+            const full = this._jsonSearchMatchesFull || [];
+            const match = full[i];
+            if (!match) return;
+
+            // Ensure pane is open + messages are rendered before trying to expand/scroll
+            if (!this.showJsonPane) {
+                this._trace('jsonSearch:openPane', { reason });
+                try { this.openJsonPane(); } catch (e) {}
+                try { await this._afterNextPaint(); } catch (e) {}
+            }
+            if (this._renderedJsonForChatId !== chat?.id) {
+                this._trace('jsonSearch:renderJsonPaneMessages', { chatId: chat?.id, reason });
+                try { await this.renderJsonPaneMessages(chat); } catch (e) {}
+            }
+
+            const msgIndex = match.msgIndex;
+
+            try { this._clearTransientJsonHighlight(); } catch (e) {}
+
+            const msgEl = container.querySelector(`.json-message[data-msg-index="${msgIndex}"]`);
+            if (!msgEl) return;
+
+            msgEl.classList.add('expanded');
+            msgEl.classList.add('search-hit');
+            msgEl.classList.add('highlighted');
+            this._trace('jsonSearch:expand', { msgIndex, reason });
+            await this._forceHydrateJsonMessage(chat, msgIndex, msgEl);
+            const cd = msgEl.querySelector('.json-message-content'); if (cd) cd.style.display = '';
+
+            await this._afterNextPaint();
+
+            const pre = msgEl.querySelector('pre');
+            if (!pre) return;
+
+            const marker = this._materializeSpanAt(pre, match.start, match.length, 'json-search-current');
+            if (marker) { this._jsonTransient = { span: marker, msgEl }; }
+
+            this._suspendJsonBackgroundHydration = true;
+            try {
+                await this._waitForStableScrollHeight(container, 80, 800);
+                await this._scrollPreOffset(container, pre, match.start, match.length);
+                await this._afterNextPaint();
+                await this._scrollPreOffset(container, pre, match.start, match.length);
+            } finally {
+                this._suspendJsonBackgroundHydration = false;
+            }
+
+            this._debugJsonViewport(`json-nav:${reason}`, msgIndex, marker);
+
+            const isMarkerVisible = (() => {
+                try {
+                    if (!marker) return false;
+                    const cr = container.getBoundingClientRect();
+                    const mr = marker.getBoundingClientRect();
+                    return (mr.bottom >= cr.top) && (mr.top <= cr.bottom);
+                } catch (e) { return false; }
+            })();
+
+            if (!isMarkerVisible) {
+                try { await this.scrollToMiddle(container, marker || msgEl); } catch (e) {}
+                await this._afterNextPaint();
+                try { await this._scrollPreOffset(container, pre, match.start, match.length); } catch (e) {}
+                this._debugJsonViewport(`json-nav:${reason}:fallback-center-marker`, msgIndex, marker);
+            }
+        } catch (e) { console.debug('_gotoJsonSearchResult failed', e); }
     }
 
     // Background hydrator that uses requestIdleCallback where available to gradually
@@ -4852,6 +5194,17 @@ class GitHubCopilotChatReader {
 
             // Clear previously materialized/transient highlights so we can create a fresh one
             try { this._clearAllCurrentSearchSpans(chatContent); } catch (e) {}
+
+            // Ensure the target message is fully hydrated before we try to locate/highlight text
+            try {
+                const chat = this.selectedChat;
+                const msgEl = chatContent.querySelector(`.message[data-msg-index="${match.msgIndex}"]`);
+                if (chat && msgEl) {
+                    this._trace('chatSearch:ensureHydrated', { msgIndex: match.msgIndex });
+                    this._hydrateMessageIfNeeded(chat, match.msgIndex, msgEl);
+                    await this._afterNextPaint();
+                }
+            } catch (e) {}
 
             // Build or find a stable anchor for this logical match
             let anchor = null;

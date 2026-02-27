@@ -348,6 +348,12 @@
         color: #999999; /* Greyed-out text */
     }
 
+        .json-search-current {
+            background: rgba(255, 215, 0, 0.35);
+            outline: 1px solid rgba(255, 215, 0, 0.55);
+            border-radius: 2px;
+        }
+
     .title-text .title-blurb {
         margin-top: 6px;
         font-size: 0.85rem;
