@@ -715,6 +715,20 @@ class GitHubCopilotChatReader {
         // Panel resize handle
         this.initPanelResize();
         
+        // Header collapse toggle
+        const toggleHeaderBtn = document.getElementById('toggleHeaderDetails');
+        const headerDetails = document.getElementById('headerDetails');
+        if (toggleHeaderBtn && headerDetails) {
+            toggleHeaderBtn.addEventListener('click', () => {
+                const isCollapsed = headerDetails.classList.toggle('collapsed');
+                toggleHeaderBtn.classList.toggle('collapsed', isCollapsed);
+                const chatHeader = document.querySelector('.chat-header');
+                if (chatHeader) {
+                    chatHeader.classList.toggle('compact', isCollapsed);
+                }
+            });
+        }
+        
         // Preferences modal controls will handle log-level toggles
         // Preferences modal
         const prefsBtn = document.getElementById('prefsBtn');
@@ -2180,6 +2194,8 @@ class GitHubCopilotChatReader {
             if (controlsRow) controlsRow.style.display = 'flex';
             const showJsonBtn = document.getElementById('showJsonBtn');
             if (showJsonBtn) showJsonBtn.style.display = 'inline-block';
+            const headerChevron = document.getElementById('toggleHeaderDetails');
+            if (headerChevron) headerChevron.style.display = 'inline-flex';
         } catch (e) {}
 
         // Bind click handler ONCE (don’t reassign per render)

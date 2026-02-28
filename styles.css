@@ -21,13 +21,15 @@
     /* Header */
     header {
         background-color: #2d2d30;
-        padding: 1rem 2rem;
+        padding: 0.4rem 1.5rem;
         border-bottom: 1px solid #3e3e42;
     }
 
     header h1 {
         color: #ffffff;
-        margin-bottom: 0.5rem;
+        margin-bottom: 0;
+        font-size: 1.3rem;
+        line-height: 1.3;
     }
 
     /* Make header span full width and place blurb at far right */
@@ -40,7 +42,7 @@
     .app-title {
         display: flex;
         align-items: center;
-        gap: 0.75rem;
+        gap: 0.5rem;
         position: relative;
     }
 
@@ -186,7 +188,8 @@
     .title-text .subtitle {
         margin: 0;
         color: #999999;
-        font-size: 0.9rem;
+        font-size: 0.8rem;
+        line-height: 1.3;
     }
 
     header p {
@@ -436,9 +439,10 @@
         }
 
     .title-text .title-blurb {
-        margin-top: 6px;
-        font-size: 0.85rem;
+        margin-top: 0;
+        font-size: 0.75rem;
         color: #9aa0a6;
+        line-height: 1.3;
     }
 
     .workspace-path {
@@ -610,22 +614,52 @@
 
     /* Chat viewer */
     .chat-header {
-        padding: 1rem 2rem;
+        padding: 0.75rem 1.5rem;
         border-bottom: 1px solid #3e3e42;
         background-color: #2d2d30;
+        position: relative;
+        z-index: 10;
+        transition: padding 0.2s ease;
     }
 
+    .chat-header.compact {
+        padding: 0.5rem 1.5rem;
+    }
+
+    /* Title row: title + Wrap/JSON buttons on the right */
+    .chat-header-title-row {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+    }
+
+    .chat-header-title-row h2 {
+        flex: 1 1 auto;
+        margin: 0;
+        color: #ffffff;
+        font-size: 1.1rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    /* Controls row sits at right end of chevron/details row */
+    #chatControlsRow {
+        display: flex;
+        gap: 0.5rem;
+        flex-shrink: 0;
+        margin-left: auto;
+    }
+
+    /* Container for search boxes (chat + dynamically injected JSON search) */
     .chat-header-top {
         display: flex;
-        /* Allow header top to wrap so additional search boxes can stack beneath the main chat search */
         flex-wrap: wrap;
         flex-direction: column;
-        justify-content: flex-start;
-        align-items: flex-start;
         gap: 0.5rem;
     }
 
-    /* Force both search boxes in the header to occupy the same full-width area when present */
+    /* Search boxes fill full width */
     .chat-header-top > .chat-search-box {
         flex: 0 0 100%;
         width: 100%;
@@ -634,6 +668,73 @@
 
     .chat-header-top > .chat-search-box input {
         width: 100%;
+    }
+
+    /* Wrapper: chevron sits inline-start, details flow beside it */
+    .collapsible-details-wrapper {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.5rem;
+        margin-top: 0.4rem;
+    }
+
+    /* Chevron: small rounded square button */
+    .header-chevron {
+        background-color: #3c3c3c;
+        color: #999;
+        border: 1px solid #555;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 0.65rem;
+        width: 22px;
+        height: 22px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        line-height: 1;
+        transition: transform 0.2s ease, color 0.2s ease, background-color 0.2s ease;
+        flex-shrink: 0;
+        margin-top: 1px;
+    }
+
+    .header-chevron:hover {
+        background-color: #505050;
+        color: #ddd;
+    }
+
+    .header-chevron.collapsed {
+        transform: rotate(-90deg);
+    }
+
+    /* Collapsible details section */
+    .collapsible-details {
+        overflow: hidden;
+        max-height: 200px;
+        transition: max-height 0.25s ease, opacity 0.25s ease;
+        opacity: 1;
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
+    .collapsible-details.collapsed {
+        max-height: 0;
+        opacity: 0;
+    }
+
+    .chat-meta {
+        display: flex;
+        gap: 1rem;
+        font-size: 0.85rem;
+        color: #999999;
+        margin-bottom: 0.25rem;
+        flex-wrap: wrap;
+    }
+
+    .chat-folder {
+        font-size: 0.85rem;
+        color: #6a9955;
+        margin-bottom: 0.25rem;
+        font-weight: 500;
     }
 
     .json-search-hit {
@@ -687,12 +788,6 @@
         width: auto;
     }
 
-    /* When the search box is placed in the header, it occupies full width */
-    .chat-header-top > .chat-search-box {
-        flex: 1 1 100%;
-        width: 100%;
-    }
-
     .chat-search-box input {
         background-color: #3c3c3c;
         border: 1px solid #555555;
@@ -728,26 +823,6 @@
         font-size: 0.75rem;
         color: #999999;
         margin-left: 0.5rem;
-    }
-
-    .chat-header h2 {
-        color: #ffffff;
-        margin-bottom: 0.5rem;
-    }
-
-    .chat-meta {
-        display: flex;
-        gap: 1rem;
-        font-size: 0.9rem;
-        color: #999999;
-    }
-
-    .chat-folder {
-        font-size: 0.9rem;
-        color: #6a9955;
-        margin-top: 0.5rem;
-        font-weight: 500;
-        padding: 0.3rem 0;
     }
 
     .chat-content {

@@ -95,8 +95,10 @@
             <!-- Right panel: Chat viewer -->
             <div class="chat-viewer-panel">
                 <div class="chat-header">
-                    <div class="chat-header-top">
+                    <div class="chat-header-title-row">
                         <h2 id="chatTitle">Select a chat to view</h2>
+                    </div>
+                    <div class="chat-header-top">
                         <div class="chat-search-box" id="chatSearchBox" style="display: none;">
                             <div class="search-mode-toggle">
                                 <button class="mode-btn active" id="chatSearchTextModeBtn" data-mode="text">Text</button>
@@ -109,18 +111,21 @@
                             <span class="search-results-info" id="chatSearchResults"></span>
                         </div>
                     </div>
-                    <div class="chat-meta">
-                        <span id="chatDate"></span>
-                        <span id="chatWorkspace"></span>
-                    </div>
-                    <div id="chatControlsRow" style="display:none; align-items:center; justify-content:space-between; width:100%;">
-                        <div class="chat-folder" id="chatFolder" style="display: none;"></div>
-                        <div style="margin-left:12px; display:flex; gap:8px; align-items:center;">
+                    <div class="collapsible-details-wrapper">
+                        <button id="toggleHeaderDetails" class="header-chevron" title="Show/hide details" style="display:none;">▾</button>
+                        <div class="collapsible-details" id="headerDetails">
+                            <div class="chat-meta">
+                                <span id="chatDate"></span>
+                                <span id="chatWorkspace"></span>
+                            </div>
+                            <div class="chat-folder" id="chatFolder" style="display: none;"></div>
+                            <div id="chatFilePath" style="font-size:0.85rem; color:#9fb2c8; display:none;"></div>
+                        </div>
+                        <div id="chatControlsRow" style="display:none;">
                             <button id="wrapCodeBtn" class="mode-btn" title="Wrap codeblock text">Wrap Codeblock Text</button>
                             <button id="showJsonBtn" class="mode-btn" title="Show in JSON">Show in JSON</button>
                         </div>
                     </div>
-                    <div id="chatFilePath" style="margin-top:6px; font-size:0.85rem; color:#9fb2c8; display:none;"></div>
                 </div>
                 
                 <!-- In-chat search overlay -->
