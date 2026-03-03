@@ -3539,32 +3539,34 @@ class GitHubCopilotChatReader {
         // Keep a full logical list of matches (for counting and navigation)
         this.searchResultsFull = [];
 
-        // Walk messages and collect matches per-message using text-node concatenation
-        // so recorded `start` values line up with TreeWalker-based materialization.
-        const msgEls = Array.from(chatContent.querySelectorAll('.message'));
-        for (const msgEl of msgEls) {
-            // collect text nodes in-order to build an exact concatenation
-            const walkerMsg = document.createTreeWalker(msgEl, NodeFilter.SHOW_TEXT, null, false);
-            const textNodes = [];
-            let tn;
-            while ((tn = walkerMsg.nextNode())) textNodes.push(tn);
-            if (textNodes.length === 0) continue;
-
-            const combined = textNodes.map(n => n.nodeValue || '').join('');
-            if (!combined) continue;
-
-            // Use a fresh RegExp instance for the combined string matching to avoid
-            // mutation of the caller-supplied regex.lastIndex across separate exec loops.
+        // Search ALL messages in the chat, not just DOM-rendered ones
+        if (this.selectedChat && Array.isArray(this.selectedChat.messages)) {
             const flags = (regex.flags || '').includes('g') ? regex.flags : (regex.flags || '') + 'g';
-            const combinedRe = new RegExp(regex.source, flags);
-            let m;
-            while ((m = combinedRe.exec(combined)) !== null) {
-                this.searchResultsFull.push({ msgIndex: Number(msgEl.dataset.msgIndex || -1), text: m[0], start: m.index, length: m[0].length });
-                if (m.index === combinedRe.lastIndex) combinedRe.lastIndex++;
+            
+            for (let msgIndex = 0; msgIndex < this.selectedChat.messages.length; msgIndex++) {
+                const msg = this.selectedChat.messages[msgIndex];
+                if (!msg || !msg.content) continue;
+                
+                const content = String(msg.content);
+                const msgRe = new RegExp(regex.source, flags);
+                let m;
+                while ((m = msgRe.exec(content)) !== null) {
+                    this.searchResultsFull.push({ msgIndex, text: m[0], start: m.index, length: m[0].length });
+                    if (m.index === msgRe.lastIndex) msgRe.lastIndex++;
+                }
             }
         }
 
-        // Now create DOM highlights but cap the total number to avoid DOM explosion
+        // Now highlight matches in currently-rendered DOM elements (up to a cap)
+        this._applyDomHighlights(regex);
+
+        this.logVerbose(`Found ${this.searchResultsFull.length} logical matches (${this.searchResults.length} highlighted DOM nodes)`);
+    }
+
+    _applyDomHighlights(regex) {
+        const chatContent = document.getElementById('chatContent');
+        if (!chatContent) return;
+
         const MAX_TOTAL_HIGHLIGHTS = 500;
         let totalHighlights = 0;
 
@@ -3604,8 +3606,6 @@ class GitHubCopilotChatReader {
                 const mark = document.createElement('span');
                 mark.className = 'search-highlight';
                 mark.textContent = match[0];
-                // remember logical index (# matches recorded so far)
-                try { mark.dataset.li = String(this.searchResultsFull.length); } catch (e) {}
                 frag.appendChild(mark);
                 lastIndex = match.index + match[0].length;
             }
@@ -3617,8 +3617,6 @@ class GitHubCopilotChatReader {
 
         // Collect DOM-created highlights (may be capped)
         this.searchResults = Array.from(chatContent.querySelectorAll('.search-highlight'));
-
-        this.logVerbose(`Found ${this.searchResultsFull.length} logical matches (${this.searchResults.length} highlighted DOM nodes)`);
     }
 
     openInChatSearch() {
@@ -5386,6 +5384,43 @@ class GitHubCopilotChatReader {
         const full = this.searchResultsFull || [];
         if (this.currentSearchIndex >= 0 && this.currentSearchIndex < full.length) {
             const match = full[this.currentSearchIndex];
+            
+            // Ensure the target message is in the visible virtual window
+            const chat = this.selectedChat;
+            if (chat && Array.isArray(chat.messages)) {
+                const targetMsgIndex = match.msgIndex;
+                const windowStart = this.chatVirtual.first;
+                const windowEnd = this.chatVirtual.first + this.chatVirtual.size;
+                
+                // If message is outside the visible window, expand/move the window to include it
+                if (targetMsgIndex < windowStart || targetMsgIndex >= windowEnd) {
+                    // Center the target message in the window
+                    const halfWindow = Math.floor(this.chatVirtual.size / 2);
+                    this.chatVirtual.first = Math.max(0, Math.min(
+                        targetMsgIndex - halfWindow,
+                        chat.messages.length - this.chatVirtual.size
+                    ));
+                    
+                    // Re-render the chat viewer with the new window
+                    try {
+                        this.renderChatViewer();
+                        await this._afterNextPaint();
+                        
+                        // Re-apply highlights in the newly rendered section
+                        if (this.currentSearchTerm) {
+                            const regex = this.buildUserRegex(this.currentSearchTerm, this.searchMode === 'regex' ? 'regex' : 'text');
+                            if (regex) {
+                                // Don't clear searchResultsFull, just update DOM highlights
+                                this.clearSearchHighlights();
+                                this._applyDomHighlights(regex);
+                            }
+                        }
+                    } catch (e) {
+                        console.error('Failed to render chat viewer during search navigation:', e);
+                    }
+                }
+            }
+            
             // Try to find an existing DOM highlight for this match (pick N-th in-message span)
             let targetEl = null;
             try {
@@ -5416,7 +5451,6 @@ class GitHubCopilotChatReader {
 
             // Ensure the target message is fully hydrated before we try to locate/highlight text
             try {
-                const chat = this.selectedChat;
                 const msgEl = chatContent.querySelector(`.message[data-msg-index="${match.msgIndex}"]`);
                 if (chat && msgEl) {
                     this._trace('chatSearch:ensureHydrated', { msgIndex: match.msgIndex });
