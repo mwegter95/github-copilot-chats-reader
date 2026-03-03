@@ -1151,11 +1151,14 @@ class GitHubCopilotChatReader {
             for (const file of fileArray) {
                 processedFiles++;
                 
-                // Look for chat session JSON files
-                if (file.name.match(/^[a-f0-9-]+\.json$/) && file.webkitRelativePath.includes('chatSessions')) {
+                // Look for chat session JSON or JSONL files
+                if (file.name.match(/^[a-f0-9-]+\.(json|jsonl)$/) && file.webkitRelativePath.includes('chatSessions')) {
                     try {
                         const content = await this.readFileAsText(file);
-                        const chatData = this.normalizeChatData(JSON.parse(content));
+                        // Handle both JSON and JSONL formats
+                        const isJsonl = file.name.endsWith('.jsonl');
+                        const parsed = isJsonl ? this.parseJsonl(content) : JSON.parse(content);
+                        const chatData = this.normalizeChatData(parsed);
                         
                         // Debug: log the structure of the first few files
                         if (chatFiles < 5) {
@@ -1209,7 +1212,22 @@ class GitHubCopilotChatReader {
                 }
             }
             
-            this.chats = chatSessions.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            // Filter out empty chats before sorting
+            const validChats = chatSessions.filter(chat => {
+                const hasValidTitle = chat.title && chat.title.trim() && chat.title !== 'Untitled Chat' && chat.title !== 'Untitled';
+                const hasMessages = Array.isArray(chat.messages) && chat.messages.length > 0;
+                return hasValidTitle || hasMessages;
+            });
+            
+            // Deduplicate by chat ID
+            const chatMap = new Map();
+            for (const chat of validChats) {
+                if (!chatMap.has(chat.id)) {
+                    chatMap.set(chat.id, chat);
+                }
+            }
+            
+            this.chats = Array.from(chatMap.values()).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
             this.filteredChats = [...this.chats];
             this.renderChatList();
             this.updateChatCount();
@@ -1268,6 +1286,111 @@ class GitHubCopilotChatReader {
             reader.onerror = () => reject(reader.error);
             reader.readAsText(file);
         });
+    }
+
+    parseJsonl(content) {
+        // Parse JSONL (JSON Lines) format - each line is a JSON object
+        // Format uses incremental updates: kind=0 (initial), kind=1 (update property), kind=2 (set/replace array)
+        try {
+            const lines = content.split('\n').filter(line => line.trim());
+            if (lines.length === 0) return null;
+
+            let state = {};
+            
+            for (const line of lines) {
+                try {
+                    const entry = JSON.parse(line);
+                    
+                    if (entry.kind === 0) {
+                        // Initial state
+                        state = entry.v || {};
+                    } else if (entry.kind === 1 && entry.k && entry.v !== undefined) {
+                        // Update operation - set value at keyPath
+                        const keyPath = entry.k;
+                        let target = state;
+                        for (let i = 0; i < keyPath.length - 1; i++) {
+                            const key = keyPath[i];
+                            // Handle array indices
+                            if (typeof key === 'number' || /^\d+$/.test(key)) {
+                                const idx = typeof key === 'number' ? key : parseInt(key, 10);
+                                if (!Array.isArray(target)) target = [];
+                                while (target.length <= idx) target.push(null);
+                                if (target[idx] === null || target[idx] === undefined) {
+                                    target[idx] = {};
+                                }
+                                target = target[idx];
+                            } else {
+                                if (!target[key]) target[key] = {};
+                                target = target[key];
+                            }
+                        }
+                        const finalKey = keyPath[keyPath.length - 1];
+                        if (typeof finalKey === 'number' || /^\d+$/.test(finalKey)) {
+                            const idx = typeof finalKey === 'number' ? finalKey : parseInt(finalKey, 10);
+                            if (!Array.isArray(target)) target = [];
+                            while (target.length <= idx) target.push(null);
+                            target[idx] = entry.v;
+                        } else {
+                            target[finalKey] = entry.v;
+                        }
+                    } else if (entry.kind === 2 && entry.k && entry.v !== undefined) {
+                        // Array set/replace operation - v is the complete array value
+                        const keyPath = entry.k;
+                        let target =state;
+                        for (let i = 0; i < keyPath.length - 1; i++) {
+                            const key = keyPath[i];
+                            // Handle array indices
+                            if (typeof key === 'number' || /^\d+$/.test(key)) {
+                                const idx = typeof key === 'number' ? key : parseInt(key, 10);
+                                if (!Array.isArray(target)) target = [];
+                                while (target.length <= idx) target.push(null);
+                                if (target[idx] === null || target[idx] === undefined) {
+                                    target[idx] = {};
+                                }
+                                target = target[idx];
+                            } else {
+                                if (!target[key]) target[key] = {};
+                                target = target[key];
+                            }
+                        }
+                        const finalKey = keyPath[keyPath.length - 1];
+                        if (typeof finalKey === 'number' || /^\d+$/.test(finalKey)) {
+                            const idx = typeof finalKey === 'number' ? finalKey : parseInt(finalKey, 10);
+                            if (!Array.isArray(target)) target = [];
+                            while (target.length <= idx) target.push(null);
+                            target[idx] = entry.v;
+                        } else {
+                            // Special handling for requests array: append new requests instead of replacing
+                            if (finalKey === 'requests' && Array.isArray(entry.v)) {
+                                // If target[finalKey] doesn't exist yet, just set it
+                                if (!Array.isArray(target[finalKey])) {
+                                    target[finalKey] = entry.v;
+                                } else {
+                                    // Append non-null items from incoming array
+                                    const existing = target[finalKey];
+                                    const incoming = entry.v;
+                                    incoming.forEach((item) => {
+                                        if (item !== null && item !== undefined) {
+                                            existing.push(item);
+                                        }
+                                    });
+                                }
+                            } else {
+                                target[finalKey] = entry.v;
+                            }
+                        }
+                    }
+                } catch (e) {
+                    // Skip malformed lines
+                    console.warn('Failed to parse JSONL line:', e);
+                }
+            }
+            
+            return state;
+        } catch (e) {
+            console.error('Failed to parse JSONL content:', e);
+            return null;
+        }
     }
 
     normalizeChatData(data) {
@@ -1458,7 +1581,9 @@ class GitHubCopilotChatReader {
             const firstReq = chatData.requests?.[0];
             const timestamp =
                 pickIso(firstReq?.timestamp || firstReq?.createdAt) ||
-                pickIso(chatData.createdAt || chatData.updatedAt) ||
+                pickIso(chatData.createdAt) ||
+                pickIso(chatData.creationDate) ||
+                pickIso(chatData.updatedAt) ||
                 pickIso(file?.mtimeMs) ||
                 '';
             
@@ -1470,6 +1595,9 @@ class GitHubCopilotChatReader {
             
             for (let reqIdx = 0; reqIdx < chatData.requests.length; reqIdx++) {
                 const request = chatData.requests[reqIdx];
+                // Skip null/undefined requests
+                if (!request || typeof request !== 'object') continue;
+                
                 // Handle user message - GitHub Copilot format: {text: "...", parts: [...]}
                 if (request.message && request.message.text) {
                     let content = null;
@@ -1871,8 +1999,27 @@ class GitHubCopilotChatReader {
                 window.__chatSummaryProblems = bad;
             }
 
-            this.chatSummaries = summaries;
-            this.filteredChats = [...summaries];
+            // Filter out empty chats (no title/requests and untitled)
+            const validSummaries = summaries.filter(s => {
+                // Skip chats explicitly marked as empty
+                if (s.status === 'empty') return false;
+                // Keep chats that have a real title (not empty, not "Untitled Chat")
+                const hasValidTitle = s.title && s.title.trim() && s.title !== 'Untitled Chat' && s.title !== 'Untitled';
+                // Or keep if it has messages/requests indicated
+                const hasContent = (s.messageCount && s.messageCount > 0) || (s.requestCount && s.requestCount > 0);
+                return hasValidTitle || hasContent;
+            });
+
+            // Deduplicate by chat ID
+            const summaryMap = new Map();
+            for (const summary of validSummaries) {
+                if (!summaryMap.has(summary.id)) {
+                    summaryMap.set(summary.id, summary);
+                }
+            }
+
+            this.chatSummaries = Array.from(summaryMap.values());
+            this.filteredChats = [...this.chatSummaries];
             this.renderChatList();
             this.updateChatCount();
             return this.chatSummaries;
@@ -5754,11 +5901,14 @@ class GitHubCopilotChatReader {
             // Third pass: chatSessions — merge/incrementally update
             for (const file of filesArray) {
                 processedFiles++;
-                if (file.name.match(/^[a-f0-9-]+\.json$/) && file.webkitRelativePath.includes('chatSessions')) {
+                if (file.name.match(/^[a-f0-9-]+\.(json|jsonl)$/) && file.webkitRelativePath.includes('chatSessions')) {
                     try {
                         let chatData = null;
                         try {
-                            chatData = this.normalizeChatData(JSON.parse(file.content));
+                            // Handle both JSON and JSONL formats
+                            const isJsonl = file.name.endsWith('.jsonl');
+                            const parsed = isJsonl ? this.parseJsonl(file.content) : JSON.parse(file.content);
+                            chatData = this.normalizeChatData(parsed);
                         } catch (parseErr) {
                             try { this.appendWatcherLog({ level: 'warn', text: `Failed to parse chat JSON: ${file.webkitRelativePath}` }); } catch (e) {}
                             try { processingSkipReasons.push({ path: file.webkitRelativePath, reason: 'parse-failed', error: String(parseErr) }); } catch (ee) {}

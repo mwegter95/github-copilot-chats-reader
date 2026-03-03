@@ -83,7 +83,8 @@ async function scanDir(dir) {
       if (entry.isDirectory()) {
         await walk(full);
       } else if (entry.isFile()) {
-        if (!entry.name.toLowerCase().endsWith('.json')) continue;
+        const name = entry.name.toLowerCase();
+        if (!name.endsWith('.json') && !name.endsWith('.jsonl')) continue;
         try {
           const stat = await fs.stat(full).catch(() => null);
           if (!stat) continue;
@@ -159,7 +160,8 @@ async function isValidChatSession(fullPath) {
 
 async function addOrUpdateFile(full) {
   try {
-    if (!full.toLowerCase().endsWith('.json')) return;
+    const lower = full.toLowerCase();
+    if (!lower.endsWith('.json') && !lower.endsWith('.jsonl')) return;
     const stat = await fs.stat(full).catch(() => null);
     if (!stat || !stat.isFile()) return;
     const rel = relFromFull(full);
@@ -523,8 +525,10 @@ function _pickTimestampFromObj(data) {
     const r0 = reqs.length ? reqs[0] : null; // prefer FIRST request with timestamp
     return (
       (r0 && (r0.timestamp || r0.createdAt)) ||
-      data.createdAt || data.updatedAt ||
-      (data.metadata && (data.metadata.createdAt || data.metadata.updatedAt)) ||
+      data.createdAt ||
+      data.creationDate ||
+      data.updatedAt ||
+      (data.metadata && (data.metadata.createdAt || data.metadata.creationDate || data.metadata.updatedAt)) ||
       ''
     );
   } catch (e) { return ''; }
@@ -541,16 +545,115 @@ function toMs(ts, fallbackMs = 0) {
   return Number.isFinite(d) ? d : fallbackMs;
 }
 
+// Parse JSONL (JSON Lines) format
+function parseJsonl(content) {
+  try {
+    const lines = content.split('\n').filter(line => line.trim());
+    if (lines.length === 0) return null;
+
+    let state = {};
+    
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line);
+        
+        if (entry.kind === 0) {
+          // Initial state
+          state = entry.v || {};
+        } else if (entry.kind === 1 && entry.k && entry.v !== undefined) {
+          // Update operation - set value at keyPath
+          const keyPath = entry.k;
+          let target = state;
+          for (let i = 0; i < keyPath.length - 1; i++) {
+            const key = keyPath[i];
+            // Handle array indices
+            if (typeof key === 'number' || /^\d+$/.test(key)) {
+              const idx = typeof key === 'number' ? key : parseInt(key, 10);
+              if (!Array.isArray(target)) target = [];
+              while (target.length <= idx) target.push(null);
+              if (target[idx] === null || target[idx] === undefined) {
+                target[idx] = {};
+              }
+              target = target[idx];
+            } else {
+              if (!target[key]) target[key] = {};
+              target = target[key];
+            }
+          }
+          const finalKey = keyPath[keyPath.length - 1];
+          if (typeof finalKey === 'number' || /^\d+$/.test(finalKey)) {
+            const idx = typeof finalKey === 'number' ? finalKey : parseInt(finalKey, 10);
+            if (!Array.isArray(target)) target = [];
+            while (target.length <= idx) target.push(null);
+            target[idx] = entry.v;
+          } else {
+            target[finalKey] = entry.v;
+          }
+        } else if (entry.kind === 2 && entry.k && entry.v !== undefined) {
+          // Array set/replace operation - v is the complete array value
+          const keyPath = entry.k;
+          let target = state;
+          for (let i = 0; i < keyPath.length - 1; i++) {
+            const key = keyPath[i];
+            // Handle array indices
+            if (typeof key === 'number' || /^\d+$/.test(key)) {
+              const idx = typeof key === 'number' ? key : parseInt(key, 10);
+              if (!Array.isArray(target)) target = [];
+              while (target.length <= idx) target.push(null);
+              if (target[idx] === null || target[idx] === undefined) {
+                target[idx] = {};
+              }
+              target = target[idx];
+            } else {
+              if (!target[key]) target[key] = {};
+              target = target[key];
+            }
+          }
+          const finalKey = keyPath[keyPath.length - 1];
+          if (typeof finalKey === 'number' || /^\d+$/.test(finalKey)) {
+            const idx = typeof finalKey === 'number' ? finalKey : parseInt(finalKey, 10);
+            if (!Array.isArray(target)) target = [];
+            while (target.length <= idx) target.push(null);
+            target[idx] = entry.v;
+          } else {
+            // Append new requests instead of replacing the entire array
+            if (finalKey === 'requests' && Array.isArray(entry.v)) {
+              if (!Array.isArray(target[finalKey])) {
+                target[finalKey] = entry.v;
+              } else {
+                for (const item of entry.v) {
+                  if (item !== null && item !== undefined) {
+                    target[finalKey].push(item);
+                  }
+                }
+              }
+            } else {
+              target[finalKey] = entry.v;
+            }
+          }
+        }
+      } catch (e) {
+        // Skip malformed lines
+      }
+    }
+    
+    return state;
+  } catch (e) {
+    return null;
+  }
+}
+
 // Reads file if needed, but NEVER returns null (never drops a chat from the list)
 async function getChatSummary(fileObj, opts = {}) {
   const maxReadBytes = Number(opts.maxReadBytes || 0); // 0 = no cap
   const storedTitle = String(opts.storedTitle || '');
   const workspaceName = String(opts.workspaceName || '');
 
-  const id = String(fileObj.name || '').replace(/\.json$/i, '');
+  const id = String(fileObj.name || '').replace(/\.(json|jsonl)$/i, '');
   const filePath = fileObj.webkitRelativePath || '';
   const workspaceHash = _workspaceHashFromRel(filePath);
   const folderName = workspaceHash || 'Unknown';
+  const isJsonl = String(fileObj.name || '').endsWith('.jsonl');
 
   let title = storedTitle.trim();
   let timestamp = '';
@@ -569,18 +672,33 @@ async function getChatSummary(fileObj, opts = {}) {
         txt = await fs.readFile(full, 'utf8');
       }
 
-      const data = JSON.parse(txt || '{}');
+      // Handle both JSON and JSONL formats
+      const data = isJsonl ? parseJsonl(txt) : JSON.parse(txt || '{}');
+      if (!data) {
+        status = 'parse-failed';
+        error = 'Failed to parse JSONL';
+      } else {
 
+      // Check for empty chat (no requests)
+      const hasRequests = Array.isArray(data.requests) && data.requests.length > 0;
+      
       if (!title) {
         title = String(_pickTitleFromObj(data) || '').trim();
-        if (!title && Array.isArray(data.requests) && data.requests.length) {
+        if (!title && hasRequests) {
           const first = data.requests.find(r => r?.message?.role === 'user' || r?.role === 'user' || r?.message?.text) || data.requests[0];
           const msg = first?.message?.text || first?.message?.content || first?.text || first?.content || '';
           if (typeof msg === 'string' && msg.trim()) title = msg.split('\n')[0].slice(0, 120);
         }
       }
 
+      // Mark chats with no requests as empty
+      if (!hasRequests) {
+        status = 'empty';
+        error = 'Chat has no messages';
+      }
+
       if (!timestamp) timestamp = String(_pickTimestampFromObj(data) || '').trim();
+      }
     } catch (e) {
       status = 'read/parse-failed';
       error = String(e && e.message ? e.message : e);
@@ -609,7 +727,7 @@ async function getChatSummary(fileObj, opts = {}) {
   };
 }
 
-// Return lightweight summaries for all chatSessions/*.json files
+// Return lightweight summaries for all chatSessions/*.json and *.jsonl files
 app.get('/workspace-chat-summaries', async (req, res) => {
   try {
     const limit = (typeof req.query.limit !== 'undefined') ? Math.max(1, Number(req.query.limit)) : 5000;
@@ -686,7 +804,7 @@ app.get('/workspace-chat-summaries', async (req, res) => {
       .filter(f => {
         if (!f?.webkitRelativePath || !f?.name) return false;
         if (!f.webkitRelativePath.includes('chatSessions')) return false;
-        return /^[a-f0-9-]+\.json$/i.test(f.name);
+        return /^[a-f0-9-]+\.(json|jsonl)$/i.test(f.name);
       })
       .sort((a, b) => Number(b.mtimeMs || 0) - Number(a.mtimeMs || 0));
 
@@ -705,7 +823,7 @@ app.get('/workspace-chat-summaries', async (req, res) => {
       const wsHash = _workspaceHashFromRel(f.webkitRelativePath);
       const wsName = workspaceMap.get(wsHash) || '';
 
-      const id = String(f.name).replace(/\.json$/i, '');
+      const id = String(f.name).replace(/\.(json|jsonl)$/i, '');
       const storedTitle = titleMap.get(id) || '';
 
       if (Number(f.size || 0) > maxFileSize) stats.tooLarge++;
@@ -727,7 +845,7 @@ app.get('/workspace-chat-summaries', async (req, res) => {
   }
 });
 
-// Return full chat data for a single chat id (file name without .json)
+// Return full chat data for a single chat id (file name without .json/.jsonl)
 app.get('/workspace-chat/:id', async (req, res) => {
   try {
     const id = req.params.id;
@@ -737,7 +855,7 @@ app.get('/workspace-chat/:id', async (req, res) => {
       try {
         if (!f || !f.name || !f.webkitRelativePath) continue;
         if (!f.webkitRelativePath.includes('chatSessions')) continue;
-        if (String(f.name).replace(/\.json$/i, '') === id) { file = f; break; }
+        if (String(f.name).replace(/\.(json|jsonl)$/i, '') === id) { file = f; break; }
       } catch (e) {}
     }
     if (!file) return res.status(404).json({ error: 'Chat not found' });
@@ -747,6 +865,20 @@ app.get('/workspace-chat/:id', async (req, res) => {
       content = await fs.readFile(fullPath, 'utf8');
     } catch (e) {
       return res.status(500).json({ error: 'Failed to read chat file' });
+    }
+
+    // Handle JSONL files - parse and return as JSON
+    const isJsonl = String(file.name || '').endsWith('.jsonl');
+    if (isJsonl) {
+      try {
+        const parsed = parseJsonl(content);
+        if (!parsed) {
+          return res.status(500).json({ error: 'Failed to parse JSONL' });
+        }
+        return res.json(parsed);
+      } catch (e) {
+        return res.status(500).json({ error: 'Failed to parse JSONL content' });
+      }
     }
 
     // Serve raw JSON text to avoid server-side double-parse/stringify for large files.
@@ -775,7 +907,7 @@ app.get('/search-chats', async (req, res) => {
       try {
         if (!f || !f.webkitRelativePath) continue;
         if (!f.webkitRelativePath.includes('chatSessions')) continue;
-        if (!f.name || !f.name.match(/^[a-f0-9-]+\.json$/i)) continue;
+        if (!f.name || !f.name.match(/^[a-f0-9-]+\.(json|jsonl)$/i)) continue;
         const size = Number(f.size || 0);
         if (size > maxFileSize) continue;
 
