@@ -666,7 +666,6 @@ class GitHubCopilotChatReader {
             // Show-in-JSON button
             const showJsonBtn = document.getElementById('showJsonBtn');
             const closeJsonBtn = document.getElementById('closeJsonBtn');
-            const copyJsonBtn = document.getElementById('copyJsonBtn');
             if (showJsonBtn) {
                 showJsonBtn.addEventListener('click', () => {
                     try {
@@ -696,20 +695,7 @@ class GitHubCopilotChatReader {
                     } catch (e) {}
                 });
             }
-            // Bind header copy/show-raw-JSON button to reveal the raw JSON viewer
-            try {
-                if (copyJsonBtn) {
-                    copyJsonBtn.addEventListener('click', () => {
-                        try {
-                            const pre = document.getElementById('jsonViewerContent');
-                            if (pre) {
-                                pre.style.display = 'block';
-                                try { pre.textContent = this._currentJsonRaw || ''; } catch (err) { pre.textContent = String(this._currentJsonRaw || ''); }
-                            }
-                        } catch (e) {}
-                    });
-                }
-            } catch (e) {}
+            // copyJsonBtn removed: raw-JSON viewer/copy removed per preference
         } catch (e) {}
         
         // Panel resize handle
@@ -2368,14 +2354,14 @@ class GitHubCopilotChatReader {
 
                     this._trace('ui:chatClick', { idx, snippet });
 
-                    // Make click-to-JSON truly 1-click reliable:
-                    if (!this.showJsonPane) {
-                        this._trace('ui:chatClick:openJsonPane', { idx });
-                        try { this.openJsonPane(); } catch (ee) {}
-                        try { await this._afterNextPaint(); } catch (ee) {}
+                    // Only scroll/highlight JSON when the JSON pane is already open.
+                    if (this.showJsonPane) {
+                        await this.showJsonForMessage(idx);
+                    } else {
+                        this._trace('ui:chatClick:jsonPaneClosed', { idx });
+                        // Do not auto-open the JSON pane on message click per user preference
+                        return;
                     }
-
-                    await this.showJsonForMessage(idx);
                 } catch (err) {
                     console.error('[ui] chat click handler failed', err);
                 }
