@@ -1575,6 +1575,35 @@ class GitHubCopilotChatReader {
             
             // Parse messages with better logic
             const messages = [];
+            
+            // Extract file attachments from requests for diff generation
+            const fileAttachments = new Map(); // filePath -> content
+            for (const request of chatData.requests) {
+                try {
+                    // Check for attachments in metadata or renderedUserMessage
+                    const metadata = request.result?.metadata || request.metadata;
+                    const rendered = metadata?.renderedUserMessage || request.renderedUserMessage;
+                    
+                    if (Array.isArray(rendered)) {
+                        for (const item of rendered) {
+                            if (item.type === 1 && item.text) {
+                                // Parse attachment tags from text
+                                const attachmentRegex = /<attachment[^>]*filePath="([^"]+)"[^>]*>([\s\S]*?)<\/attachment>/g;
+                                let match;
+                                while ((match = attachmentRegex.exec(item.text)) !== null) {
+                                    const filePath = match[1];
+                                    const content = match[2];
+                                    if (filePath && content) {
+                                        fileAttachments.set(filePath, content);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e) {
+                    // Ignore attachment parsing errors
+                }
+            }
 
             // NOTE: safeAppend is defined inside the response-processing block
             // so it can access the `currentMessage` variable in that scope.
@@ -1704,14 +1733,35 @@ class GitHubCopilotChatReader {
                     for (const response of responses) {
                         // Handle different response kinds
                         if (response.kind === 'inlineReference' && response.inlineReference) {
-                            safeAppend(`\`${response.inlineReference.name}\``);
+                            const ref = response.inlineReference;
+                            let refName = ref.name;
+                            
+                            // If no name, extract from path/fsPath
+                            if (!refName) {
+                                const pathStr = ref.fsPath || ref.path || ref.external || '';
+                                if (pathStr) {
+                                    // Remove file:// protocol if present
+                                    const cleanPath = pathStr.replace(/^file:\/\/\//, '').replace(/%40/g, '@').replace(/%20/g, ' ');
+                                    refName = cleanPath.split('/').pop() || cleanPath;
+                                }
+                            }
+                            
+                            // Final fallbacks
+                            refName = refName || ref.value || ref.text || 'file';
+                            safeAppend(`\`${refName}\``);
                         } else if (response.kind === 'codeblockUri' && response.uri) {
-                            const fileName = response.uri.fsPath ? response.uri.fsPath.split('/').pop() : (response.uri.path ? response.uri.path.split('/').pop() : 'file');
+                            const fileName = response.uri.fsPath?.split('/').pop() 
+                                || response.uri.path?.split('/').pop() 
+                                || response.uri.fsPath 
+                                || response.uri.path 
+                                || 'file';
                             safeAppend(`\n\n📝 **Edited** \`${fileName}\``);
                         } else if (response.kind === 'textEditGroup') {
                             try {
                                 const filePath = response.uri?.path || response.uri?.fsPath || '';
-                                const fileName = filePath.split('/').pop() || filePath;
+                                const fileName = filePath ? (filePath.split('/').pop() || filePath) : 'file';
+                                const originalContent = fileAttachments.get(filePath) || '';
+                                
                                 if (response.edits && Array.isArray(response.edits)) {
                                     for (const editPair of response.edits) {
                                         if (Array.isArray(editPair) && editPair.length > 0) {
@@ -1721,7 +1771,8 @@ class GitHubCopilotChatReader {
                                                         file: fileName,
                                                         fullPath: filePath,
                                                         text: edit.text,
-                                                        range: edit.range
+                                                        range: edit.range,
+                                                        originalContent: originalContent
                                                     });
                                                 }
                                             }
@@ -1815,7 +1866,8 @@ class GitHubCopilotChatReader {
                 }
                 
                 // Check for toolCallRounds in result.metadata (newer format)
-                if (request.result && request.result.metadata && request.result.metadata.toolCallRounds) {
+                // Only process if request.response was not already handled above to avoid duplication
+                else if (request.result && request.result.metadata && request.result.metadata.toolCallRounds) {
                     for (const round of request.result.metadata.toolCallRounds) {
                         // Add the response text first
                         if (round.response) {
@@ -2727,7 +2779,8 @@ class GitHubCopilotChatReader {
                 msgEl.appendChild(header);
                 msgEl.appendChild(contentDiv);
 
-                msgEl.addEventListener('click', async (ev) => {
+                // Only collapse/expand on double-click to the header
+                header.addEventListener('dblclick', async (ev) => {
                     try {
                         ev.stopPropagation();
 
@@ -2743,6 +2796,9 @@ class GitHubCopilotChatReader {
                         if (cd) cd.style.display = msgEl.classList.contains('expanded') ? '' : 'none';
                     } catch (e) {}
                 });
+                
+                // Add cursor style to indicate header is clickable
+                header.style.cursor = 'pointer';
 
                 frag.appendChild(msgEl);
                 pendingEls.push({ msgEl, contentDiv, md });
@@ -3287,7 +3343,15 @@ class GitHubCopilotChatReader {
         }
         let out = '<div class="edits-container">';
         for (const [filePath, fileEdits] of groups) {
-            const displayPath = filePath || 'file';
+            // Extract filename from path, prefer non-empty values
+            let displayPath = 'file';
+            if (filePath && filePath !== 'file') {
+                displayPath = filePath.includes('/') ? filePath.split('/').pop() : filePath;
+            }
+            // If still generic, try the first edit's file field
+            if (displayPath === 'file' && fileEdits.length > 0 && fileEdits[0].file && fileEdits[0].file !== 'file') {
+                displayPath = fileEdits[0].file;
+            }
             out += `<div class="edit-group">`;
             out += `<div class="edit-file-header">\uD83D\uDCDD Edited: ${this.escapeHtml(displayPath)}</div>`;
             const merged = this.mergeConsecutiveEdits(fileEdits);
@@ -3364,23 +3428,196 @@ class GitHubCopilotChatReader {
         return merged;
     }
 
+    // Simple Myers-like diff algorithm for line-by-line comparison
+    computeLineDiff(oldLines, newLines) {
+        const m = oldLines.length;
+        const n = newLines.length;
+        
+        // Build LCS (longest common subsequence) length table
+        const lcs = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
+        
+        for (let i = 1; i <= m; i++) {
+            for (let j = 1; j <= n; j++) {
+                if (oldLines[i - 1] === newLines[j - 1]) {
+                    lcs[i][j] = lcs[i - 1][j - 1] + 1;
+                } else {
+                    lcs[i][j] = Math.max(lcs[i - 1][j], lcs[i][j - 1]);
+                }
+            }
+        }
+        
+        // Backtrack to build the diff
+        const diff = [];
+        let i = m, j = n;
+        
+        while (i > 0 || j > 0) {
+            if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
+                // Lines match - context
+                diff.unshift({ type: 'context', oldLine: i - 1, newLine: j - 1, content: oldLines[i - 1] });
+                i--;
+                j--;
+            } else if (j > 0 && (i === 0 || lcs[i][j - 1] >= lcs[i - 1][j])) {
+                // Line added
+                diff.unshift({ type: 'added', newLine: j - 1, content: newLines[j - 1] });
+                j--;
+            } else if (i > 0) {
+                // Line removed
+                diff.unshift({ type: 'removed', oldLine: i - 1, content: oldLines[i - 1] });
+                i--;
+            }
+        }
+        
+        return diff;
+    }
+
     parseEditLines(edit) {
-        let lines = String(edit.text || '').split('\n');
-        // If the text ends with a trailing newline, split produces a trailing empty string.
-        // Avoid rendering an extra blank numbered line unless the edit truly represents that.
-        if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+        const newText = String(edit.text || '');
+        const newLines = newText.split('\n');
+        // Remove trailing empty line from split
+        if (newLines.length > 1 && newLines[newLines.length - 1] === '') newLines.pop();
+        
         const startLine = edit.range?.startLineNumber || 1;
-        return lines.map((content, idx) => {
-            // Heuristic type detection from diff markers
-            let type = 'context';
-            if (content.startsWith('+')) type = 'added';
-            else if (content.startsWith('-')) type = 'removed';
-            return {
-                number: startLine + idx,
-                content: content,
-                type
-            };
-        });
+        const endLine = edit.range?.endLineNumber || startLine;
+        
+        // Check if the text already has diff markers
+        const hasDiffMarkers = newLines.some(ln => /^[+-][^+-]/.test(ln));
+        
+        if (hasDiffMarkers) {
+            // Already has diff markers, parse them as before
+            return newLines.map((content, idx) => {
+                let type = 'context';
+                let displayContent = content;
+                
+                if (/^\+[^+]/.test(content)) {
+                    type = 'added';
+                    displayContent = content.slice(1);
+                } else if (/^-[^-]/.test(content)) {
+                    type = 'removed';
+                    displayContent = content.slice(1);
+                } else if (content.startsWith('@@')) {
+                    type = 'context';
+                } else if (content.startsWith(' ') || content.startsWith('\t') || !content.trim()) {
+                    type = 'context';
+                }
+                
+                return {
+                    number: startLine + idx,
+                    content: displayContent,
+                    type
+                };
+            });
+        }
+        
+        // No diff markers - generate a proper line-by-line diff using original content
+        const originalContent = edit.originalContent || '';
+        if (originalContent && startLine && endLine) {
+            const originalLines = originalContent.split('\n');
+            
+            // Extract the old lines that are being replaced
+            const oldLines = originalLines.slice(startLine - 1, endLine);
+            
+            // Compute line-by-line diff
+            const diff = this.computeLineDiff(oldLines, newLines);
+            
+            // Convert to display format with context around changes
+            const result = [];
+            const CONTEXT_LINES = 3; // Show 3 lines of context around changes
+            
+            // Find change boundaries
+            let hasChanges = false;
+            for (let i = 0; i < diff.length; i++) {
+                if (diff[i].type !== 'context') {
+                    hasChanges = true;
+                    break;
+                }
+            }
+            
+            if (!hasChanges) {
+                // No changes, show first few and last few lines as context
+                const maxContext = 5;
+                for (let i = 0; i < Math.min(diff.length, maxContext); i++) {
+                    result.push({
+                        number: startLine + (diff[i].oldLine || 0),
+                        content: diff[i].content,
+                        type: 'context'
+                    });
+                }
+                if (diff.length > maxContext * 2) {
+                    result.push({
+                        number: startLine + maxContext,
+                        content: `... ${diff.length - maxContext * 2} unchanged lines ...`,
+                        type: 'context'
+                    });
+                }
+                for (let i = Math.max(maxContext, diff.length - maxContext); i < diff.length; i++) {
+                    result.push({
+                        number: startLine + (diff[i].oldLine || 0),
+                        content: diff[i].content,
+                        type: 'context'
+                    });
+                }
+                return result;
+            }
+            
+            // Show changes with context
+            let lastIncluded = -1;
+            for (let i = 0; i < diff.length; i++) {
+                const item = diff[i];
+                
+                // Include if it's a change, or if it's context near a change
+                let include = item.type !== 'context';
+                
+                if (!include) {
+                    // Check if this context line is near a change
+                    for (let j = Math.max(0, i - CONTEXT_LINES); j <= Math.min(diff.length - 1, i + CONTEXT_LINES); j++) {
+                        if (diff[j].type !== 'context') {
+                            include = true;
+                            break;
+                        }
+                    }
+                }
+                
+                if (include) {
+                    // Check if we need to add a gap indicator
+                    if (lastIncluded >= 0 && i - lastIncluded > 1) {
+                        const gap = i - lastIncluded - 1;
+                        if (gap > CONTEXT_LINES * 2) {
+                            result.push({
+                                number: startLine + (diff[lastIncluded].oldLine || 0) + 1,
+                                content: `... ${gap} unchanged lines ...`,
+                                type: 'context'
+                            });
+                        } else {
+                            // Include the gap lines as context
+                            for (let g = lastIncluded + 1; g < i; g++) {
+                                result.push({
+                                    number: startLine + (diff[g].oldLine || diff[g].newLine || 0),
+                                    content: diff[g].content,
+                                    type: 'context'
+                                });
+                            }
+                        }
+                    }
+                    
+                    result.push({
+                        number: startLine + (item.oldLine !== undefined ? item.oldLine : (item.newLine || 0)),
+                        content: item.content,
+                        type: item.type
+                    });
+                    
+                    lastIncluded = i;
+                }
+            }
+            
+            return result;
+        }
+        
+        // Fallback: just show as added lines (no original content available)
+        return newLines.map((content, idx) => ({
+            number: startLine + idx,
+            content: content,
+            type: 'added'
+        }));
     }
 
     renderSingleEdit(edit) {
@@ -3388,7 +3625,9 @@ class GitHubCopilotChatReader {
         
         let html = '<div class="edit-block"><div class="edit-lines">';
         for (const line of edit.lines) {
-            const lineClass = line.type === 'added' ? 'edit-line-added' : 'edit-line-removed';
+            const lineClass = line.type === 'added' ? 'edit-line-added' : 
+                             line.type === 'removed' ? 'edit-line-removed' : 
+                             'edit-line-context';
             html += `<div class="edit-line ${lineClass}">`;
             html += `<span class="edit-line-number">${line.number}</span>`;
             html += `<span class="edit-line-content">${this.escapeHtml(line.content)}</span>`;
