@@ -8,3 +8,14 @@ output.txt
 diff_output8f5e66e.txt
 script_lastcommit.js
 styles_lastcommit.css
+test-append-fix.js
+test-compare-structures.js
+test-debug-merge.js
+test-debug-parse.js
+test-final-parse.js
+test-jsonl-parse.js
+test-parse-full.js
+test-sequence.js
+test-server-parseJsonl.js
+test-trace-message.js
+test-understand-format.js
