@@ -968,14 +968,16 @@
     }
 
     /* In-chat search styling */
-    .search-highlight {
+    .search-highlight,
+    .search-highlight-transient {
         background-color: #ffff0080;
         color: #000;
         padding: 1px 2px;
         border-radius: 2px;
     }
 
-    .search-highlight.current {
+    .search-highlight.current,
+    .search-highlight-transient.current {
         background-color: #ff6b35;
         color: #fff;
     }

@@ -3428,42 +3428,107 @@ class GitHubCopilotChatReader {
         return merged;
     }
 
-    // Simple Myers-like diff algorithm for line-by-line comparison
+    // Myers diff algorithm for line-by-line comparison (same as git diff)
     computeLineDiff(oldLines, newLines) {
         const m = oldLines.length;
         const n = newLines.length;
+        const max = m + n;
         
-        // Build LCS (longest common subsequence) length table
-        const lcs = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
+        // V array stores the furthest reaching D-path
+        const v = {};
+        v[1] = 0;
         
-        for (let i = 1; i <= m; i++) {
-            for (let j = 1; j <= n; j++) {
-                if (oldLines[i - 1] === newLines[j - 1]) {
-                    lcs[i][j] = lcs[i - 1][j - 1] + 1;
+        const trace = [];
+        
+        // Myers algorithm: find shortest edit script
+        for (let d = 0; d <= max; d++) {
+            trace.push({ ...v });
+            
+            for (let k = -d; k <= d; k += 2) {
+                let x;
+                
+                // Choose whether to go down or right
+                if (k === -d || (k !== d && v[k - 1] < v[k + 1])) {
+                    x = v[k + 1]; // Move down (insertion)
                 } else {
-                    lcs[i][j] = Math.max(lcs[i - 1][j], lcs[i][j - 1]);
+                    x = v[k - 1] + 1; // Move right (deletion)
+                }
+                
+                let y = x - k;
+                
+                // Extend diagonal as far as possible (matching lines)
+                while (x < m && y < n && oldLines[x] === newLines[y]) {
+                    x++;
+                    y++;
+                }
+                
+                v[k] = x;
+                
+                // Found the endpoint
+                if (x >= m && y >= n) {
+                    return this._backtrackMyersDiff(trace, oldLines, newLines, d);
                 }
             }
         }
         
-        // Backtrack to build the diff
-        const diff = [];
-        let i = m, j = n;
+        // Fallback: shouldn't reach here
+        return this._backtrackMyersDiff(trace, oldLines, newLines, trace.length - 1);
+    }
+    
+    // Backtrack through Myers diff trace to build the edit script
+    _backtrackMyersDiff(trace, oldLines, newLines, d) {
+        const m = oldLines.length;
+        const n = newLines.length;
         
-        while (i > 0 || j > 0) {
-            if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
-                // Lines match - context
-                diff.unshift({ type: 'context', oldLine: i - 1, newLine: j - 1, content: oldLines[i - 1] });
-                i--;
-                j--;
-            } else if (j > 0 && (i === 0 || lcs[i][j - 1] >= lcs[i - 1][j])) {
-                // Line added
-                diff.unshift({ type: 'added', newLine: j - 1, content: newLines[j - 1] });
-                j--;
-            } else if (i > 0) {
-                // Line removed
-                diff.unshift({ type: 'removed', oldLine: i - 1, content: oldLines[i - 1] });
-                i--;
+        let x = m;
+        let y = n;
+        const diff = [];
+        
+        for (let depth = d; depth >= 0; depth--) {
+            const v = trace[depth];
+            const k = x - y;
+            
+            let prevK;
+            if (k === -depth || (k !== depth && v[k - 1] < v[k + 1])) {
+                prevK = k + 1;
+            } else {
+                prevK = k - 1;
+            }
+            
+            const prevX = v[prevK];
+            const prevY = prevX - prevK;
+            
+            // Add diagonal (matching) lines
+            while (x > prevX && y > prevY) {
+                x--;
+                y--;
+                diff.unshift({ 
+                    type: 'context', 
+                    oldLine: x, 
+                    newLine: y, 
+                    content: oldLines[x] 
+                });
+            }
+            
+            // Add the edit operation
+            if (depth > 0) {
+                if (x === prevX) {
+                    // Insertion
+                    y--;
+                    diff.unshift({ 
+                        type: 'added', 
+                        newLine: y, 
+                        content: newLines[y] 
+                    });
+                } else {
+                    // Deletion
+                    x--;
+                    diff.unshift({ 
+                        type: 'removed', 
+                        oldLine: x, 
+                        content: oldLines[x] 
+                    });
+                }
             }
         }
         
@@ -3844,6 +3909,48 @@ class GitHubCopilotChatReader {
         this.searchResults = Array.from(chatContent.querySelectorAll('.search-highlight'));
     }
 
+    // Apply DOM highlights to a single already-hydrated message element.
+    // Called after per-message hydration so navigation always has properly-styled spans to target.
+    _applyDomHighlightsToMsg(msgEl, regex) {
+        if (!msgEl || !regex) return;
+        try {
+            const nodeRegex = new RegExp(regex.source, regex.flags || 'gi');
+            const walker = document.createTreeWalker(msgEl, NodeFilter.SHOW_TEXT, null, false);
+            const nodesToProcess = [];
+            let n;
+            while ((n = walker.nextNode())) {
+                const parentEl = n.parentElement;
+                if (parentEl && parentEl.classList && parentEl.classList.contains('search-highlight')) continue;
+                try {
+                    nodeRegex.lastIndex = 0;
+                    if (n.nodeValue && nodeRegex.test(n.nodeValue)) nodesToProcess.push(n);
+                } catch (e) {}
+            }
+            for (const textNode of nodesToProcess) {
+                const parent = textNode.parentNode;
+                if (!parent) continue;
+                const text = textNode.nodeValue || '';
+                const frag = document.createDocumentFragment();
+                let lastIndex = 0;
+                regex.lastIndex = 0;
+                let match;
+                while ((match = regex.exec(text)) !== null) {
+                    if (match.index === regex.lastIndex) regex.lastIndex++;
+                    if (match.index > lastIndex) frag.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+                    const mark = document.createElement('span');
+                    mark.className = 'search-highlight';
+                    mark.textContent = match[0];
+                    frag.appendChild(mark);
+                    lastIndex = match.index + match[0].length;
+                }
+                if (lastIndex < text.length) frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+                if (frag.childNodes.length > 0) {
+                    try { parent.replaceChild(frag, textNode); } catch (e) {}
+                }
+            }
+        } catch (e) {}
+    }
+
     openInChatSearch() {
         if (!this.selectedChat) return;
         // Clear dedicated search when using overlay
@@ -3966,10 +4073,10 @@ class GitHubCopilotChatReader {
     // DOM highlights are capped. We operate on text nodes to avoid clobbering markup.
     _clearTransientHighlight() {
         try {
-            if (!this._transient || !this._transient.span) return;
+            if (!this._transient || !this._transient.span) { this._transient = null; return; }
             const span = this._transient.span;
             const parent = span.parentNode;
-            if (!parent) return;
+            if (!parent) { this._transient = null; return; }
             const text = span.textContent || '';
             const txtNode = document.createTextNode(text);
             parent.replaceChild(txtNode, span);
@@ -3979,7 +4086,7 @@ class GitHubCopilotChatReader {
         this._transient = null;
     }
 
-    _ensureTransientHighlight(match) {
+    _ensureTransientHighlight(match, ordinal = 0) {
         try {
             // Clear existing transient first
             this._clearTransientHighlight();
@@ -3989,23 +4096,30 @@ class GitHubCopilotChatReader {
             const msgEl = chatContent.querySelector(`.message[data-msg-index="${match.msgIndex}"]`);
             if (!msgEl) return null;
 
-            // Walk text nodes within the message to find the first occurrence matching the text
+            // Walk text nodes to find the N-th (ordinal) occurrence of the search text
             const walker = document.createTreeWalker(msgEl, NodeFilter.SHOW_TEXT, null, false);
             let node;
             const needle = String(match.text || '').toLowerCase();
+            let skipped = 0;
             while ((node = walker.nextNode())) {
                 const nv = node.nodeValue || '';
-                const idx = nv.toLowerCase().indexOf(needle);
-                if (idx !== -1) {
-                    // Split text node into [before][match][after]
-                    const after = node.splitText(idx);
-                    const matchNode = after.splitText(needle.length);
-                    const span = document.createElement('span');
-                    span.className = 'search-highlight-transient';
-                    span.textContent = matchNode.nodeValue;
-                    matchNode.parentNode.replaceChild(span, matchNode);
-                    this._transient = { span, msgEl };
-                    return span;
+                let searchFrom = 0;
+                while (true) {
+                    const idx = nv.toLowerCase().indexOf(needle, searchFrom);
+                    if (idx === -1) break;
+                    if (skipped >= ordinal) {
+                        // Split: node=[before], matchNode=[matched text], rest=[after]
+                        const matchNode = node.splitText(idx);
+                        matchNode.splitText(needle.length); // creates [after], matchNode stays as [matched text]
+                        const span = document.createElement('span');
+                        span.className = 'search-highlight-transient';
+                        span.textContent = matchNode.nodeValue;
+                        matchNode.parentNode.replaceChild(span, matchNode);
+                        this._transient = { span, msgEl };
+                        return span;
+                    }
+                    skipped++;
+                    searchFrom = idx + needle.length;
                 }
             }
         } catch (e) {}
@@ -4014,10 +4128,10 @@ class GitHubCopilotChatReader {
 
     _clearTransientJsonHighlight() {
         try {
-            if (!this._jsonTransient || !this._jsonTransient.span) return;
+            if (!this._jsonTransient || !this._jsonTransient.span) { this._jsonTransient = null; return; }
             const span = this._jsonTransient.span;
             const parent = span.parentNode;
-            if (!parent) return;
+            if (!parent) { this._jsonTransient = null; return; }
             const text = span.textContent || '';
             const txtNode = document.createTextNode(text);
             parent.replaceChild(txtNode, span);
@@ -4039,8 +4153,9 @@ class GitHubCopilotChatReader {
                 const nv = node.nodeValue || '';
                 const idx = nv.toLowerCase().indexOf(needle);
                 if (idx !== -1) {
-                    const after = node.splitText(idx);
-                    const matchNode = after.splitText(needle.length);
+                    // Split: node=[before], matchNode=[matched text], rest=[after]
+                    const matchNode = node.splitText(idx);
+                    matchNode.splitText(needle.length); // creates [after], matchNode stays as [matched text]
                     const span = document.createElement('span');
                     span.className = 'json-search-transient';
                     span.textContent = matchNode.nodeValue;
@@ -5431,7 +5546,11 @@ class GitHubCopilotChatReader {
                 if (direct) return direct;
             } catch (e) {}
 
-            // 2) Try to pick the N-th existing span in this message based on earlier matches
+            // 2) Try to pick the N-th existing span in this message based on earlier matches.
+            // Note: match.start is an offset into raw message.content (pre-render), not into the
+            // rendered DOM text, so _materializeMatchSpan (offset-based) is intentionally NOT used
+            // here. When no DOM span is found, the caller falls through to _ensureTransientHighlight
+            // which searches by text content (correct for rendered HTML).
             const spans = Array.from(msgEl.querySelectorAll('.search-highlight'));
             if (spans.length > 0) {
                 let ordinal = 0;
@@ -5440,15 +5559,6 @@ class GitHubCopilotChatReader {
                 }
                 if (spans[ordinal]) return spans[ordinal];
             }
-
-            // 3) Materialize one span at the exact offset and tag it so future lookups are direct
-            try {
-                const created = this._materializeMatchSpan(chatContent, match, 'search-highlight');
-                if (created) {
-                    try { created.dataset.li = String(li); } catch (e) {}
-                    return created;
-                }
-            } catch (e) {}
         } catch (e) {}
         return null;
     }
@@ -5609,65 +5719,8 @@ class GitHubCopilotChatReader {
         const full = this.searchResultsFull || [];
         if (this.currentSearchIndex >= 0 && this.currentSearchIndex < full.length) {
             const match = full[this.currentSearchIndex];
-            
-            // Ensure the target message is in the visible virtual window
-            const chat = this.selectedChat;
-            if (chat && Array.isArray(chat.messages)) {
-                const targetMsgIndex = match.msgIndex;
-                const windowStart = this.chatVirtual.first;
-                const windowEnd = this.chatVirtual.first + this.chatVirtual.size;
-                
-                // If message is outside the visible window, expand/move the window to include it
-                if (targetMsgIndex < windowStart || targetMsgIndex >= windowEnd) {
-                    // Center the target message in the window
-                    const halfWindow = Math.floor(this.chatVirtual.size / 2);
-                    this.chatVirtual.first = Math.max(0, Math.min(
-                        targetMsgIndex - halfWindow,
-                        chat.messages.length - this.chatVirtual.size
-                    ));
-                    
-                    // Re-render the chat viewer with the new window
-                    try {
-                        this.renderChatViewer();
-                        await this._afterNextPaint();
-                        
-                        // Re-apply highlights in the newly rendered section
-                        if (this.currentSearchTerm) {
-                            const regex = this.buildUserRegex(this.currentSearchTerm, this.searchMode === 'regex' ? 'regex' : 'text');
-                            if (regex) {
-                                // Don't clear searchResultsFull, just update DOM highlights
-                                this.clearSearchHighlights();
-                                this._applyDomHighlights(regex);
-                            }
-                        }
-                    } catch (e) {
-                        console.error('Failed to render chat viewer during search navigation:', e);
-                    }
-                }
-            }
-            
-            // Try to find an existing DOM highlight for this match (pick N-th in-message span)
-            let targetEl = null;
-            try {
-                const chatContent = document.getElementById('chatContent');
-                if (chatContent) {
-                    const msgEl = chatContent.querySelector(`.message[data-msg-index="${match.msgIndex}"]`);
-                    if (msgEl) {
-                        const allSpans = Array.from(msgEl.querySelectorAll('.search-highlight'));
-                        if (allSpans.length > 0) {
-                            // determine ordinal: how many earlier logical matches are in this same message
-                            let ordinal = 0;
-                            for (let i = 0; i < this.currentSearchIndex; i++) {
-                                if (full[i] && full[i].msgIndex === match.msgIndex) ordinal++;
-                            }
-                            targetEl = allSpans[ordinal] || allSpans[0];
-                        }
-                    }
-                }
-            } catch (e) {}
 
-            // If no DOM highlight exists for this particular logical match, materialize an exact-span first,
-            // falling back to a transient highlight if materialization fails.
+            const chat = this.selectedChat;
             const chatContent = document.getElementById('chatContent');
             if (!chatContent) return;
 
@@ -5684,11 +5737,28 @@ class GitHubCopilotChatReader {
                 }
             } catch (e) {}
 
+            // Re-apply DOM highlights to this message after hydration (innerHTML replacement wipes
+            // any spans that _applyDomHighlights put into the old preview text). This ensures
+            // _getDomAnchor always has correctly-positioned, styled spans to target.
+            try {
+                const msgEl = chatContent.querySelector(`.message[data-msg-index="${match.msgIndex}"]`);
+                if (msgEl && msgEl.querySelectorAll('.search-highlight').length === 0 && this.currentSearchTerm) {
+                    const regex = this.buildUserRegex(this.currentSearchTerm, this.searchMode === 'regex' ? 'regex' : 'text');
+                    if (regex) this._applyDomHighlightsToMsg(msgEl, regex);
+                }
+            } catch (e) {}
+
+            // Compute ordinal: how many earlier logical matches are in this same message
+            let ordinal = 0;
+            for (let i = 0; i < this.currentSearchIndex; i++) {
+                if (full[i] && full[i].msgIndex === match.msgIndex) ordinal++;
+            }
+
             // Build or find a stable anchor for this logical match
             let anchor = null;
             try { anchor = this._getDomAnchor(match, full, this.currentSearchIndex); } catch (e) { anchor = null; }
             if (!anchor) {
-                try { anchor = this._ensureTransientHighlight(match); } catch (e) { anchor = null; }
+                try { anchor = this._ensureTransientHighlight(match, ordinal); } catch (e) { anchor = null; }
             }
             if (!anchor) {
                 try { anchor = chatContent.querySelector(`.message[data-msg-index="${match.msgIndex}"]`); } catch (e) { anchor = null; }
