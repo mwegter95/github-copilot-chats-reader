@@ -2,7 +2,6 @@
   "name": "old-chats-reader-github-copilot",
   "version": "1.0.0",
   "description": "Static UI to browse GitHub Copilot chat history with optional local watcher",
-  "main": "src/main.js",
   "scripts": {
     "watch-server": "node tools/watch-server.js",
     "watch-server:quiet": "node tools/watch-server.js",
@@ -10,13 +9,9 @@
     "watch-server:logs": "WATCHER_VERBOSE=1 node tools/watch-server.js",
     "watch-server:status": "WATCHER_SHOW_STATUS=1 node tools/watch-server.js",
     "serve": "live-server --port=5500 --quiet",
-    "start": "./node_modules/.bin/concurrently \"npm:serve\" \"npm:watch-server:quiet\"",
-    "start:logs": "./node_modules/.bin/concurrently \"npm:serve\" \"npm:watch-server:logs\"",
-    "start:status": "./node_modules/.bin/concurrently \"npm:serve\" \"npm:watch-server:status\"",
-    "electron:dev": "electron .",
-    "dist": "electron-builder",
-    "make-icons": "bash tools/make-icons.sh assets/github-copilot-chats-reader-logo.jpg",
-    "collect-release": "bash tools/collect-release.sh"
+    "start": "concurrently \"npm:serve\" \"npm:watch-server:quiet\"",
+    "start:logs": "concurrently \"npm:serve\" \"npm:watch-server:logs\"",
+    "start:status": "concurrently \"npm:serve\" \"npm:watch-server:status\""
   },
   "dependencies": {
     "chokidar": "^3.5.3",
@@ -26,28 +21,5 @@
     "live-server": "^1.2.2",
     "nodemon": "^2.0.22",
     "ws": "^8.13.0"
-  },
-  "devDependencies": {
-    "electron": "^26.0.0",
-    "electron-builder": "^24.6.0"
-  },
-  "build": {
-    "appId": "com.example.copilot-chat-reader",
-    "productName": "Copilot Chat Reader",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "**/*",
-      "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
-    ],
-    "mac": {
-      "target": ["dmg"],
-      "icon": "assets/github-copilot-chats-reader-logo.jpg"
-    },
-    "win": {
-      "target": ["nsis"],
-      "icon": "assets/github-copilot-chats-reader-logo.jpg"
-    }
   }
 }
